@@ -1,0 +1,484 @@
+// 중복 탐지 워커. OpenCV 는 특징점(AKAZE) 추출과 비교에만 쓰고, 정렬·검증은 직접 계산한다.
+/* global cv, importScripts, OPENCV_URL */
+'use strict';
+importScripts(OPENCV_URL);
+
+const ready = new Promise(ok => {
+  const done = () => { delete cv.then; ok(); };
+  if (cv.Mat) done(); else cv.onRuntimeInitialized = done;
+});
+
+const N_FEAT = 700;
+const WORK = 620;          // 패널을 √면적 ≈ 620px 로 맞춰 비교
+const panels = new Map();
+let akaze, bf, clahe;
+
+const post = (id, result, transfer) => self.postMessage({ id, result }, transfer ?? []);
+self.onmessage = async ({ data }) => {
+  try {
+    await ready;
+    if (data.op === 'prep') post(data.id, prep(data));
+    else if (data.op === 'load') { for (const p of data.panels) panels.set(p.id, p); post(data.id, true); }
+    else if (data.op === 'pairs') post(data.id, data.pairs.flatMap(([a, b]) => comparePanels(panels.get(a), panels.get(b))));
+    else if (data.op === 'ping') post(data.id, true);
+  } catch (e) {
+    self.postMessage({ id: data.id, error: typeof e === 'number' && cv.exceptionFromPtr ? cv.exceptionFromPtr(e).msg : (e?.message ?? String(e)) });
+  }
+};
+
+/* ---------- 1. 패널 분리와 특징점 ---------- */
+
+function prep({ imageId, rgba, w, h }) {
+  const px = new Uint8ClampedArray(rgba);
+  const gray = toGray(px, w, 0, 0, w, h, false);
+  const rects = splitPanels(gray, w, h);
+  return rects.map((r, i) => makePanel(px, w, r, `${imageId}:${i}`, imageId));
+}
+
+function toGray(px, W, x, y, w, h, useMax) {
+  const g = new Uint8Array(w * h);
+  for (let j = 0, o = 0; j < h; j++) for (let i = 0, p = ((y + j) * W + x) * 4; i < w; i++, p += 4)
+    g[o++] = useMax ? Math.max(px[p], px[p + 1], px[p + 2]) : 0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2];
+  return g;
+}
+
+/** 흰 여백을 따라 그림을 패널로 나눈다(재귀 XY-cut). */
+function splitPanels(g, W, H) {
+  const INK = 244, MIN = 40;
+  const S = new Uint32Array((W + 1) * (H + 1)); // 잉크 픽셀 적분 영상
+  for (let y = 0; y < H; y++) for (let x = 0, row = 0; x < W; x++) {
+    row += g[y * W + x] < INK ? 1 : 0;
+    S[(y + 1) * (W + 1) + x + 1] = S[y * (W + 1) + x + 1] + row;
+  }
+  const ink = (x0, y0, x1, y1) => S[y1 * (W + 1) + x1] - S[y0 * (W + 1) + x1] - S[y1 * (W + 1) + x0] + S[y0 * (W + 1) + x0];
+  const out = [];
+
+  function runs(r, horizontal) {
+    const [a, b] = horizontal ? [r.y0, r.y1] : [r.x0, r.x1];
+    const span = horizontal ? r.x1 - r.x0 : r.y1 - r.y0, tol = Math.floor(span * 0.003);
+    const segs = []; let start = -1, blank = 0;
+    for (let i = a; i <= b; i++) {
+      const isInk = i < b && (horizontal ? ink(r.x0, i, r.x1, i + 1) : ink(i, r.y0, i + 1, r.y1)) > tol;
+      if (isInk) { if (start < 0) start = i; blank = 0; }
+      else if (start >= 0 && (++blank >= 2 || i === b)) { segs.push([start, i === b ? b - blank + 1 : i - blank + 1]); start = -1; blank = 0; }
+    }
+    return segs;
+  }
+  function visit(r, depth) {
+    const v = runs(r, false), hz = runs(r, true);
+    if (!v.length || !hz.length) return [];
+    const t = { x0: v[0][0], x1: v.at(-1)[1], y0: hz[0][0], y1: hz.at(-1)[1] };
+    if (t.x1 - t.x0 < MIN || t.y1 - t.y0 < MIN) return [];
+    if (depth < 8) for (const [segs, horizontal] of hz.length >= v.length ? [[hz, true], [v, false]] : [[v, false], [hz, true]]) {
+      if (segs.length < 2) continue;
+      const kids = segs.flatMap(([a, b]) => visit(horizontal ? { ...t, y0: a, y1: b } : { ...t, x0: a, x1: b }, depth + 1));
+      // 나눴을 때 내용이 많이 사라지면(글자, 밴드 등) 나누지 않는다.
+      const kept = kids.reduce((s, k) => s + ink(k.x0, k.y0, k.x1, k.y1), 0);
+      if (!kids.length || kept < 0.7 * ink(t.x0, t.y0, t.x1, t.y1)) continue;
+      // 그래프 본체와 축 제목은 한 덩어리로 둔다.
+      const big = kids.reduce((m, k) => Math.max(m, (k.x1 - k.x0) * (k.y1 - k.y0)), 0);
+      if (big > 0.6 * (t.x1 - t.x0) * (t.y1 - t.y0) && isGraphic(g, W, t.x0, t.y0, t.x1, t.y1)) return [t];
+      return kids;
+    }
+    return [t];
+  }
+  out.push(...visit({ x0: 0, y0: 0, x1: W, y1: H }, 0));
+  return out.map(r => ({ x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0 }));
+}
+
+/** 그래프·글자처럼 평평한 면과 날카로운 선으로만 된 그림인지. */
+function isGraphic(g, W, x0, y0, x1, y1) {
+  let flat = 0, sharp = 0, n = 0, white = 0;
+  for (let y = Math.max(1, y0); y < y1 - 1; y++) for (let x = Math.max(1, x0); x < x1 - 1; x++) {
+    let lo = 255, hi = 0;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const v = g[(y + j) * W + x + i]; if (v < lo) lo = v; if (v > hi) hi = v;
+    }
+    n++; if (hi - lo <= 6) flat++; else if (hi - lo >= 70) sharp++;
+    if (lo >= 244) white++;
+  }
+  if (!n) return true;
+  const rough = n - flat;
+  return rough < 0.004 * n || (flat > 0.6 * n && sharp > 0.3 * rough) || (white > 0.6 * n && sharp > 0.2 * rough);
+}
+
+function makePanel(px, W, r, id, imageId) {
+  let sum = 0, cr = 0, cg = 0, cb = 0; const col = [1, 1, 1]; // col: 어두운 배경을 뺀 대표 색
+  for (let y = r.y; y < r.y + r.h; y += 2) for (let x = r.x, p = (y * W + r.x) * 4; x < r.x + r.w; x += 2, p += 8) {
+    cr += px[p]; cg += px[p + 1]; cb += px[p + 2]; sum += 1;
+    if (Math.max(px[p], px[p + 1], px[p + 2]) > 60) { col[0] += px[p]; col[1] += px[p + 1]; col[2] += px[p + 2]; }
+  }
+  const mean = (cr + cg + cb) / (3 * sum), tot = col[0] + col[1] + col[2];
+  // 어두운 형광 사진은 밝기 가중 평균 대신 최댓값을 써서 파란색(DAPI)이 묻히지 않게 한다.
+  const native = toGray(px, W, r.x, r.y, r.w, r.h, mean < 90);
+  const p = { id, imageId, rect: r, chroma: col.map(c => c / tot), graphic: isGraphic(native, r.w, 0, 0, r.w, r.h) };
+
+  const s = Math.min(3, WORK / Math.sqrt(r.w * r.h));
+  p.s = s; p.w = Math.round(r.w * s); p.h = Math.round(r.h * s);
+  const src = cv.matFromArray(r.h, r.w, cv.CV_8UC1, native), g = new cv.Mat(), eq = new cv.Mat(), fl = new cv.Mat();
+  cv.resize(src, g, new cv.Size(p.w, p.h), 0, 0, s < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
+  p.gray = new Uint8Array(g.data);
+  clahe ??= new cv.CLAHE(3, new cv.Size(8, 8));
+  clahe.apply(g, eq);
+  p.feat = features(eq, false);
+  cv.flip(eq, fl, 1);
+  p.flip = features(fl, true);
+  p.thumb = thumbnail(p.gray, p.w, p.h);
+  src.delete(); g.delete(); eq.delete(); fl.delete();
+  return p;
+}
+
+function features(mat) {
+  if (!akaze) { akaze = new cv.AKAZE(); akaze.setThreshold(0.0001); }
+  const kps = new cv.KeyPointVector(), desc = new cv.Mat(), mask = new cv.Mat();
+  akaze.detectAndCompute(mat, mask, kps, desc);
+  const n = kps.size(), all = [];
+  for (let i = 0; i < n; i++) { const k = kps.get(i); all.push([k.response, k.pt.x, k.pt.y, k.size, k.angle, i]); }
+  all.sort((a, b) => b[0] - a[0]);
+  // 한곳에 몰리지 않도록 8x8 격자마다 상한을 둔다.
+  const cap = Math.ceil(N_FEAT / 28), cells = new Uint16Array(64), pick = [], rest = [];
+  for (const k of all) {
+    const c = Math.min(7, k[1] / mat.cols * 8 | 0) + 8 * Math.min(7, k[2] / mat.rows * 8 | 0);
+    (cells[c]++ < cap ? pick : rest).push(k);
+  }
+  const sel = pick.concat(rest).slice(0, N_FEAT), L = desc.cols;
+  const kp = new Float32Array(sel.length * 4), d = new Uint8Array(sel.length * L);
+  sel.forEach((k, i) => {
+    kp.set([k[1], k[2], k[3], k[4] * Math.PI / 180], i * 4);
+    d.set(desc.data.subarray(k[5] * L, (k[5] + 1) * L), i * L);
+  });
+  kps.delete(); desc.delete(); mask.delete();
+  return { n: sel.length, L, kp, d };
+}
+
+/* ---------- 2. 두 패널 비교 ---------- */
+
+function comparePanels(A, B) {
+  if (A.graphic || B.graphic) return A.graphic && B.graphic && A !== B ? compareGraphs(A, B) : [];
+  const self_ = A === B, found = [];
+  for (const mirrored of [false, true]) {
+    let pairs = matchFeatures(A.feat, mirrored ? B.flip : B.feat, self_ && !mirrored);
+    for (let round = 0; round < (self_ ? 5 : 3) && pairs.length >= 7; round++) {
+      const m = fitTransform(pairs);
+      if (!m) break;
+      pairs = pairs.filter(p => !m.inliers.includes(p));
+      const M = mirrored ? unflip(m.M, B.w) : m.M;
+      const v = verify(A, B, M, self_);
+      const need = self_ ? 0.8 : 0.55;
+      const n = m.inliers.length;
+      if (v && n >= 7 && v.agree >= need && credible(n, v)) add(found, A, B, M, mirrored, n, v, self_);
+    }
+  }
+  if (!self_ && !found.length) { const d = compareWhole(A, B); if (d) add(found, A, B, d.M, d.mirrored, 0, d.v, false); }
+  return found;
+}
+
+/** 미세 무늬가 압축으로 사라진 그림은 일치점 수와 일치율을 더 엄격하게 본다. */
+const credible = (n, v) => v.fine >= 0.5 || (n >= 20 && v.fine >= 0.15) || (n >= 12 && v.fine >= 0.3 && v.area >= 0.2);
+
+function add(found, A, B, M, mirrored, inliers, v, self_) {
+  const quadB = corners(v.box).map(([x, y]) => apply(M, x, y));
+  const f = { a: A.id, b: B.id, M: toImage(A, B, M), mirrored, inliers, agree: v.agree, ncc: v.ncc, fine: v.fine, area: v.area,
+    boxA: imageBox(A, v.box), quadB: quadB.map(([x, y]) => [x / B.s + B.rect.x, y / B.s + B.rect.y]) };
+  const det = M[0] * M[4] - M[1] * M[3];
+  f.scale = Math.sqrt(Math.abs(det)) * A.s / B.s;
+  f.angle = Math.atan2(M[3], M[0]) * 180 / Math.PI;
+  if (mirrored) f.angle = Math.atan2(-M[3], -M[0]) * 180 / Math.PI; // 좌우 반전 후의 회전각
+  f.colorDiff = Math.hypot(...A.chroma.map((c, i) => c - B.chroma[i]));
+  f.strong = v.agree >= 0.8 && v.ncc >= 0.88 && v.fine >= 0.35 && (inliers >= 15 || inliers === 0);
+  if (self_) {
+    // A→B 와 B→A 로 두 번 잡힌 것은 하나로
+    const bb = bounds(f.quadB);
+    // 둥근 세포나 대칭 무늬가 제자리에서 자기 자신과 맞은 경우는 뺀다.
+    const gap = Math.hypot(f.boxA.x + f.boxA.w / 2 - bb.x - bb.w / 2, f.boxA.y + f.boxA.h / 2 - bb.y - bb.h / 2);
+    if (gap < 0.5 * Math.max(f.boxA.w, f.boxA.h) || iou(f.boxA, bb) > 0.3) return;
+    if (found.some(o => (iou(o.boxA, f.boxA) > 0.3 && iou(bounds(o.quadB), bb) > 0.3) ||
+      (iou(o.boxA, bb) > 0.3 && iou(bounds(o.quadB), f.boxA) > 0.3))) return;
+  } else if (found.some(o => iou(o.boxA, f.boxA) > 0.5 && iou(bounds(o.quadB), bounds(f.quadB)) > 0.5)) return;
+  found.push(f);
+}
+
+const apply = (M, x, y) => [M[0] * x + M[1] * y + M[2], M[3] * x + M[4] * y + M[5]];
+const corners = b => [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
+const unflip = (M, w) => [-M[0], -M[1], w - 1 - M[2], M[3], M[4], M[5]];
+const imageBox = (P, b) => ({ x: b.x / P.s + P.rect.x, y: b.y / P.s + P.rect.y, w: b.w / P.s, h: b.h / P.s });
+function toImage(A, B, M) { // 작업 좌표계 → 원본 이미지 좌표계
+  const k = A.s / B.s, [a, b, c, d, e, f] = M;
+  return [a * k, b * k, c / B.s + B.rect.x - (a * A.rect.x + b * A.rect.y) * k,
+          d * k, e * k, f / B.s + B.rect.y - (d * A.rect.x + e * A.rect.y) * k];
+}
+function bounds(q) {
+  const xs = q.map(p => p[0]), ys = q.map(p => p[1]), x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(...xs) - x, h: Math.max(...ys) - y };
+}
+function iou(a, b) {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x), h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h / (a.w * a.h + b.w * b.h - w * h) : 0;
+}
+
+function matchFeatures(fa, fb, same) {
+  if (fa.n < 7 || fb.n < 7) return [];
+  bf ??= new cv.BFMatcher(cv.NORM_HAMMING, false);
+  const da = cv.matFromArray(fa.n, fa.L, cv.CV_8UC1, fa.d), db = cv.matFromArray(fb.n, fb.L, cv.CV_8UC1, fb.d);
+  const res = new cv.DMatchVectorVector(), out = [];
+  bf.knnMatch(da, db, res, same ? Math.min(8, fb.n) : 2);
+  for (let i = 0; i < res.size(); i++) {
+    const row = res.get(i), x = fa.kp[i * 4], y = fa.kp[i * 4 + 1];
+    let best = null, second = null;
+    for (let k = 0; k < row.size(); k++) {
+      const m = row.get(k), u = fb.kp[m.trainIdx * 4], v = fb.kp[m.trainIdx * 4 + 1];
+      if (same && Math.hypot(u - x, v - y) < 24) continue;
+      if (!best) best = { d: m.distance, j: m.trainIdx, u, v };
+      else if (Math.hypot(u - best.u, v - best.v) > 6) { second = m.distance; break; }
+    }
+    row.delete();
+    if (!best || best.d > 150) continue;
+    if (best.d < 55 || (second !== null && best.d < 0.82 * second) || (second === null && best.d < 90))
+      out.push({ x, y, u: best.u, v: best.v, d: best.d,
+        s: fb.kp[best.j * 4 + 2] / fa.kp[i * 4 + 2], t: fb.kp[best.j * 4 + 3] - fa.kp[i * 4 + 3] });
+  }
+  da.delete(); db.delete(); res.delete();
+  return out.sort((a, b) => a.d - b.d);
+}
+
+function inkBox({ gray, w, h }) {
+  let x0 = w, x1 = -1, y0 = h, y1 = -1;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (gray[y * w + x] < 170) {
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  }
+  return x1 - x0 > 20 && y1 - y0 > 20 ? { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } : null;
+}
+
+/** 그래프·글자 그림은 눈금과 글꼴이 비슷하기 마련이라, 전체가 똑같을 때만 알린다. */
+function compareGraphs(A, B) {
+  // 여백과 압축 얼룩의 차이를 없애려고 진한 잉크의 바깥 테두리끼리 맞춘다.
+  const p = inkBox(A), q = inkBox(B);
+  if (!p || !q || Math.abs(Math.log(p.w / p.h * q.h / q.w)) > 0.03) return [];
+  const sx = q.w / p.w, sy = q.h / p.h, M = [sx, 0, q.x - sx * p.x, 0, sy, q.y - sy * p.y];
+  const { w, h } = A, a = box(A.gray, w, h, 3), b = box(B.gray, B.w, B.h, 3);
+  let ink = 0, diff = 0;
+  for (let y = p.y; y < p.y + p.h; y++) for (let x = p.x; x < p.x + p.w; x++) {
+    const v = Math.min(B.h - 1, Math.round(M[4] * y + M[5])), u = Math.min(B.w - 1, Math.round(M[0] * x + M[2]));
+    const c = a[y * w + x], d = b[v * B.w + u];
+    if (Math.min(c, d) < 235) { ink++; if (Math.abs(c - d) > 40) diff++; }
+  }
+  if (!ink || diff > 0.03 * ink) return [];
+  const found = [];
+  add(found, A, B, M, false, 0, { box: { x: 0, y: 0, w, h }, agree: 1 - diff / ink, ncc: 1, fine: 1, area: 1 }, false);
+  found[0].graphic = true;
+  return found;
+}
+
+/** 두 패널 사이의 이동·회전·확대 변환을 찾는다(RANSAC → 최소제곱). */
+function fitTransform(pairs) {
+  let seed = 7; const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647; // 매번 같은 결과
+  let best = null, score = 0;
+  const test = (M, loose) => {
+    const s = Math.hypot(M[0], M[3]);
+    if (!(s > 0.2 && s < 5)) return;
+    let n = 0;
+    for (const p of pairs) {
+      const dx = M[0] * p.x + M[1] * p.y + M[2] - p.u, dy = M[3] * p.x + M[4] * p.y + M[5] - p.v;
+      const tol = loose ? 5 + 0.05 * Math.hypot(p.u - loose.u, p.v - loose.v) : 4;
+      if (dx * dx + dy * dy < tol * tol) n++;
+    }
+    if (loose) n *= 0.8;
+    if (n > score) { score = n; best = { M, loose }; }
+  };
+  for (const p of pairs.slice(0, 250)) {
+    const c = p.s * Math.cos(p.t), q = p.s * Math.sin(p.t);
+    test([c, -q, p.u - c * p.x + q * p.y, q, c, p.v - q * p.x - c * p.y], p);
+  }
+  for (let i = 0; i < 600; i++) {
+    const k = i < 300 ? Math.min(60, pairs.length) : pairs.length;
+    const p = pairs[rnd() * k | 0], q = pairs[rnd() * k | 0];
+    const X = q.x - p.x, Y = q.y - p.y, U = q.u - p.u, V = q.v - p.v, L = X * X + Y * Y;
+    if (L < 225) continue;
+    const c = (X * U + Y * V) / L, s = (X * V - Y * U) / L;
+    test([c, -s, p.u - c * p.x + s * p.y, s, c, p.v - s * p.x - c * p.y]);
+  }
+  if (!best || score < 5) return null;
+  let M = best.M, inliers = [];
+  for (let it = 0; it < 6; it++) {
+    const tol = it === 0 ? 7 : it < 3 ? 5 : 4;
+    inliers = pairs.filter(p => {
+      const l = it === 0 && best.loose ? 0.05 * Math.hypot(p.u - best.loose.u, p.v - best.loose.v) : 0;
+      return Math.hypot(M[0] * p.x + M[1] * p.y + M[2] - p.u, M[3] * p.x + M[4] * p.y + M[5] - p.v) < tol + l;
+    });
+    if (inliers.length < 5) return null;
+    M = (it >= 2 && inliers.length >= 12 && fitAffine(inliers)) || fitSimilarity(inliers);
+  }
+  const s = Math.sqrt(Math.abs(M[0] * M[4] - M[1] * M[3]));
+  if (!(s > 0.2 && s < 5)) return null;
+  // 같은 점에 몰린 일치는 한 번만 센다.
+  const cells = new Set(inliers.map(p => (p.x / 6 | 0) + ',' + (p.y / 6 | 0)));
+  return cells.size >= 6 ? { M, inliers } : null;
+}
+
+function fitSimilarity(ps) {
+  let mx = 0, my = 0, mu = 0, mv = 0; const n = ps.length;
+  for (const p of ps) { mx += p.x; my += p.y; mu += p.u; mv += p.v; }
+  mx /= n; my /= n; mu /= n; mv /= n;
+  let L = 1e-9, c = 0, s = 0;
+  for (const p of ps) { const x = p.x - mx, y = p.y - my, u = p.u - mu, v = p.v - mv; L += x * x + y * y; c += x * u + y * v; s += x * v - y * u; }
+  c /= L; s /= L;
+  return [c, -s, mu - c * mx + s * my, s, c, mv - s * mx - c * my];
+}
+
+function fitAffine(ps) { // 가로세로 비율이 바뀐 경우까지 허용
+  let mx = 0, my = 0, mu = 0, mv = 0; const n = ps.length;
+  for (const p of ps) { mx += p.x; my += p.y; mu += p.u; mv += p.v; }
+  mx /= n; my /= n; mu /= n; mv /= n;
+  let xx = 0, xy = 0, yy = 0, xu = 0, yu = 0, xv = 0, yv = 0;
+  for (const p of ps) { const x = p.x - mx, y = p.y - my, u = p.u - mu, v = p.v - mv; xx += x * x; xy += x * y; yy += y * y; xu += x * u; yu += y * u; xv += x * v; yv += y * v; }
+  const D = xx * yy - xy * xy;
+  if (D < 0.02 * xx * yy || D <= 0) return null;
+  const a = (xu * yy - yu * xy) / D, b = (yu * xx - xu * xy) / D, d = (xv * yy - yv * xy) / D, e = (yv * xx - xv * xy) / D;
+  const s1 = Math.hypot(a, d), s2 = Math.hypot(b, e);
+  if (Math.max(s1, s2) > 2.2 * Math.min(s1, s2) || Math.abs(a * b + d * e) > 0.15 * s1 * s2) return null;
+  return [a, b, mu - a * mx - b * my, d, e, mv - d * mx - e * my];
+}
+
+/* ---------- 3. 픽셀 단위 검증 ---------- */
+
+function box(src, w, h, r) { // 이동 평균
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h), k = 1 / (2 * r + 1);
+  const cl = (v, m) => v < 0 ? 0 : v > m ? m : v;
+  for (let y = 0; y < h; y++) {
+    let s = 0; const o = y * w;
+    for (let i = -r; i <= r; i++) s += src[o + cl(i, w - 1)];
+    for (let x = 0; x < w; x++) { tmp[o + x] = s * k; s += src[o + cl(x + r + 1, w - 1)] - src[o + cl(x - r, w - 1)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = 0;
+    for (let i = -r; i <= r; i++) s += tmp[cl(i, h - 1) * w + x];
+    for (let y = 0; y < h; y++) { out[y * w + x] = s * k; s += tmp[cl(y + r + 1, h - 1) * w + x] - tmp[cl(y - r, h - 1) * w + x]; }
+  }
+  return out;
+}
+
+/** B 를 A 위에 겹쳐 놓고 어디까지 실제로 같은지 지역 상관계수로 확인한다. */
+function verify(A, B, M, self_) {
+  const { w, h } = A, scale = Math.sqrt(Math.abs(M[0] * M[4] - M[1] * M[3]));
+  // 해상도가 다른 두 이미지를 같은 선명도로 맞춘다.
+  const ra = Math.max(1, Math.round(0.7 / scale)), rb = Math.max(1, Math.round(0.7 * scale));
+  const a = box(A.gray, w, h, ra), bs = box(B.gray, B.w, B.h, rb);
+  const b = new Float32Array(w * h), inside = new Uint8Array(w * h);
+  for (let y = 0, o = 0; y < h; y++) for (let x = 0; x < w; x++, o++) {
+    const u = M[0] * x + M[1] * y + M[2], v = M[3] * x + M[4] * y + M[5];
+    if (u < 0 || v < 0 || u >= B.w - 1 || v >= B.h - 1) { b[o] = a[o]; continue; }
+    const i = u | 0, j = v | 0, fu = u - i, fv = v - j, p = j * B.w + i;
+    b[o] = (bs[p] * (1 - fu) + bs[p + 1] * fu) * (1 - fv) + (bs[p + B.w] * (1 - fu) + bs[p + B.w + 1] * fu) * fv;
+    inside[o] = 1;
+  }
+  const R = 8, mul = (p, q) => { const o = new Float32Array(p.length); for (let i = 0; i < o.length; i++) o[i] = p[i] * q[i]; return o; };
+  const ma = box(a, w, h, R), mb = box(b, w, h, R), aa = box(mul(a, a), w, h, R), bb = box(mul(b, b), w, h, R), ab = box(mul(a, b), w, h, R);
+
+  const C = 8, cw = Math.floor(w / C), ch = Math.floor(h / C);
+  const state = new Uint8Array(cw * ch), val = new Float32Array(cw * ch); // 0 판단불가 1 불일치 2 일치
+  for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
+    const o = (j * C + 4) * w + i * C + 4;
+    if (!inside[o] || !inside[(j * C) * w + i * C] || !inside[(j * C + 7) * w + i * C + 7]) continue;
+    const va = Math.max(0, aa[o] - ma[o] ** 2), vb = Math.max(0, bb[o] - mb[o] ** 2);
+    if (Math.max(va, vb) < 9) continue; // 무늬가 없는 면
+    const r = (ab[o] - ma[o] * mb[o]) / Math.sqrt((va + 0.5) * (vb + 0.5));
+    val[j * cw + i] = r; state[j * cw + i] = r > 0.8 ? 2 : 1;
+  }
+  // 일치하는 칸을 가까운 것끼리 묶어 가장 큰 덩어리를 고른다.
+  const seen = new Uint8Array(cw * ch); let best = null;
+  for (let s = 0; s < state.length; s++) {
+    if (state[s] !== 2 || seen[s]) continue;
+    const comp = [s]; seen[s] = 1;
+    for (let k = 0; k < comp.length; k++) {
+      const x = comp[k] % cw, y = comp[k] / cw | 0;
+      for (let j = Math.max(0, y - 3); j <= Math.min(ch - 1, y + 3); j++) for (let i = Math.max(0, x - 3); i <= Math.min(cw - 1, x + 3); i++) {
+        const q = j * cw + i; if (state[q] === 2 && !seen[q]) { seen[q] = 1; comp.push(q); }
+      }
+    }
+    if (!best || comp.length > best.length) best = comp;
+  }
+  if (!best) return null;
+  // 가장자리의 우연한 일치가 상자를 넓히지 않게 1% 씩 잘라 낸다.
+  const cut = Math.floor(best.length * 0.01);
+  const xs = best.map(q => q % cw).sort((p, q) => p - q), ys = best.map(q => q / cw | 0).sort((p, q) => p - q);
+  const x0 = xs[cut], x1 = xs[xs.length - 1 - cut], y0 = ys[cut], y1 = ys[ys.length - 1 - cut];
+  let hit = 0, valid = 0, sum = 0;
+  for (let j = y0; j <= y1; j++) for (let i = x0; i <= x1; i++) {
+    const q = j * cw + i; if (state[q]) valid++; if (state[q] === 2) { hit++; sum += val[q]; }
+  }
+  const area = hit * C * C, minArea = Math.min(w * h, B.w * B.h / (scale * scale));
+  if (area < Math.max(2500, (self_ ? 0.008 : 0.03) * minArea)) return null;
+  const bx = { x: x0 * C, y: y0 * C, w: (x1 - x0 + 1) * C, h: (y1 - y0 + 1) * C };
+  if (bx.w < 32 || bx.h < 32) return null;
+  if (isGraphic(A.gray, w, bx.x, bx.y, bx.x + bx.w, bx.y + bx.h)) return null; // 글자·눈금만 같은 경우
+  // 큰 모양(밴드, 둥근 세포)만 닮은 것과 구별하려고 미세한 잡음 무늬끼리의 상관도 잰다.
+  const la = box(a, w, h, 4), lb = box(b, w, h, 4), lim = v => Math.max(-10, Math.min(10, v));
+  let n = 0, sp = 0, sq = 0, pp = 0, qq = 0, pq = 0; const gain = Math.sqrt(varRatio(best, aa, ma, bb, mb, w, cw, C));
+  for (let y = bx.y; y < Math.min(h, bx.y + bx.h); y++) for (let x = bx.x; x < Math.min(w, bx.x + bx.w); x++) {
+    const o = y * w + x; if (!inside[o]) continue;
+    const p = lim(a[o] - la[o]), q = lim((b[o] - lb[o]) * gain); n++; sp += p; sq += q; pp += p * p; qq += q * q; pq += p * q;
+  }
+  const fine = (pq - sp * sq / n) / Math.sqrt((pp - sp * sp / n) * (qq - sq * sq / n) + 1e-6);
+  return { box: bx, agree: hit / valid, ncc: sum / hit, area: area / minArea, fine };
+}
+
+function varRatio(cells, aa, ma, bb, mb, w, cw, C) {
+  let p = 1, q = 1;
+  for (const c of cells) { const o = ((c / cw | 0) * C + 4) * w + (c % cw) * C + 4; p += aa[o] - ma[o] ** 2; q += bb[o] - mb[o] ** 2; }
+  return p / q;
+}
+
+/* ---------- 4. 특징점이 적은 그림(블롯 등)의 통째 비교 ---------- */
+
+const TH = 64;
+function thumbnail(g, w, h) {
+  const src = cv.matFromArray(h, w, cv.CV_8UC1, g), d = new cv.Mat();
+  cv.resize(src, d, new cv.Size(TH, TH), 0, 0, cv.INTER_AREA);
+  const t = Float32Array.from(d.data); src.delete(); d.delete();
+  return t;
+}
+function corr(a, b, idx) {
+  let sa = 0, sb = 0, aa = 0, bb = 0, ab = 0; const n = a.length;
+  for (let i = 0; i < n; i++) { const p = a[i], q = b[idx ? idx[i] : i]; sa += p; sb += q; aa += p * p; bb += q * q; ab += p * q; }
+  const va = aa - sa * sa / n, vb = bb - sb * sb / n;
+  return va > 1 && vb > 1 ? (ab - sa * sb / n) / Math.sqrt(va * vb) : 0;
+}
+// 8가지 방향(회전 4 x 반전 2): (x,y)∈[0,1]² → B 의 비율 좌표
+const DIRS = [[1, 0, 0, 1], [0, -1, 1, 0], [-1, 0, 0, -1], [0, 1, -1, 0], [-1, 0, 0, 1], [0, 1, 1, 0], [1, 0, 0, -1], [0, -1, -1, 0]];
+const DIR_IDX = DIRS.map(([a, b, c, d]) => {
+  const m = new Uint16Array(TH * TH), k = TH - 1;
+  for (let y = 0; y < TH; y++) for (let x = 0; x < TH; x++)
+    m[y * TH + x] = (c * x + d * y + (c + d < 0 ? k : 0)) * TH + (a * x + b * y + (a + b < 0 ? k : 0));
+  return m;
+});
+
+function compareWhole(A, B) {
+  let best = null;
+  DIRS.forEach((D, i) => {
+    const swap = D[0] === 0, ratio = (A.w / A.h) / (swap ? B.h / B.w : B.w / B.h);
+    if (ratio < 0.8 || ratio > 1.25) return;
+    const r = corr(A.thumb, B.thumb, DIR_IDX[i]);
+    if (r > 0.93 && (!best || r > best.r)) best = { r, D };
+  });
+  if (!best) return null;
+  const [a, b, c, d] = best.D, U = B.w - 1, V = B.h - 1;
+  let M = [a * U / (A.w - 1), b * U / (A.h - 1), a + b < 0 ? U : 0, c * V / (A.w - 1), d * V / (A.h - 1), c + d < 0 ? V : 0];
+  // 밴드 모양만 비슷한 것과 구별하려고 미세한 잡음 무늬가 같은지 본다.
+  const { w, h } = A, hp = P => { const s = box(P.gray, P.w, P.h, 1), l = box(P.gray, P.w, P.h, 6); return s.map((v, i) => v - l[i]); };
+  const ha = hp(A), hb = hp(B); let top = { r: -1 };
+  for (let dy = -6; dy <= 6; dy += 1) for (let dx = -6; dx <= 6; dx += 1) {
+    let n = 0, sa = 0, sb = 0, aa = 0, bb = 0, ab = 0;
+    for (let y = 8; y < h - 8; y += 3) for (let x = 8; x < w - 8; x += 3) {
+      const u = Math.round(M[0] * x + M[1] * y + M[2] + dx), v = Math.round(M[3] * x + M[4] * y + M[5] + dy);
+      if (u < 0 || v < 0 || u >= B.w || v >= B.h) continue;
+      const p = Math.max(-12, Math.min(12, ha[y * w + x])), q = Math.max(-12, Math.min(12, hb[v * B.w + u]));
+      n++; sa += p; sb += q; aa += p * p; bb += q * q; ab += p * q;
+    }
+    const r = (ab - sa * sb / n) / Math.sqrt((aa - sa * sa / n) * (bb - sb * sb / n) + 1e-6);
+    if (r > top.r) top = { r, dx, dy };
+  }
+  if (top.r < 0.6 && best.r < 0.985) return null;
+  M = [M[0], M[1], M[2] + top.dx, M[3], M[4], M[5] + top.dy];
+  const v = verify(A, B, M, false);
+  return v && v.agree >= 0.7 && v.fine >= (top.r < 0.6 ? 0.15 : 0.3) ? { M, v, mirrored: M[0] * M[4] - M[1] * M[3] < 0 } : null;
+}
