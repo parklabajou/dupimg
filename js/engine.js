@@ -97,22 +97,22 @@ function splitPanels(g, W, H) {
  * 사진·젤·블롯에는 부드럽게 이어지는 명암(soft)이 넓게 있다.
  */
 function isGraphic(g, W, x0, y0, x1, y1) {
-  if (!looksGraphic(g, W, x0, y0, x1, y1)) return false;
+  if (!looksGraphic(g, W, x0, y0, x1, y1, 0.52)) return false;
   // 크게 늘린 사진은 명암이 완만해져 그림처럼 보일 수 있어 절반 크기로 한 번 더 확인한다.
   const w = (x1 - x0) >> 1, h = (y1 - y0) >> 1;
   if (Math.min(w, h) < 40) return true;
   const s = new Uint8Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0, o = (y0 + 2 * y) * W + x0; x < w; x++, o += 2)
     s[y * w + x] = (g[o] + g[o + 1] + g[o + W] + g[o + W + 1]) >> 2;
-  return looksGraphic(s, w, 0, 0, w, h);
+  return looksGraphic(s, w, 0, 0, w, h, 0.38);
 }
 
-function looksGraphic(g, W, x0, y0, x1, y1) {
+function looksGraphic(g, W, x0, y0, x1, y1, plain) {
   x0 = Math.max(1, x0); y0 = Math.max(1, y0); x1 = Math.min(W - 1, x1); y1 = Math.min(g.length / W - 1, y1);
   const w = x1 - x0, h = y1 - y0;
   if (w < 8 || h < 8) return true;
   const S = new Uint32Array((w + 1) * (h + 1)); // 명암이 없거나 너무 날카로운 픽셀 수의 적분 영상
-  let flat = 0, sharp = 0, white = 0, soft = 0, dark = 0, faint = 0; const n = w * h;
+  let flat = 0, sharp = 0, white = 0, soft = 0, dark = 0, faint = 0, edge = 0; const n = w * h;
   for (let y = 0; y < h; y++) for (let x = 0, row = 0; x < w; x++) {
     let lo = 255, hi = 0;
     for (let j = -1; j <= 1; j++) for (let i = -1, o = (y0 + y + j) * W + x0 + x; i <= 1; i++) {
@@ -122,6 +122,7 @@ function looksGraphic(g, W, x0, y0, x1, y1) {
     if (d <= 6) flat++; else if (d >= 70) sharp++;
     if (lo >= 244) white++; else if (hi < 70) dark++;
     if (d > 3) faint++;
+    if (d >= 40) edge++;
     row += d <= 6 || d >= 70 ? 1 : 0;
     S[(y + 1) * (w + 1) + x + 1] = S[y * (w + 1) + x + 1] + row;
   }
@@ -130,6 +131,8 @@ function looksGraphic(g, W, x0, y0, x1, y1) {
   const rough = n - flat;
   // 어두운 배경은 형광 사진이다. 글씨, 화살표, 눈금 막대가 얹혀 있어도 빼지 않는다.
   if (dark > 0.3 * n) return faint < 0.002 * n;
+  // 칸마다 색을 칠한 표(히트맵)와 색 띠: 고른 면과 선뿐이고 은은한 명암(3~6)이 거의 없다.
+  if (white < 0.3 * n && flat > plain * n && faint - rough < 0.06 * n && edge > 0.2 * rough) return true;
   if (white < 0.3 * n) return rough < 0.004 * n || (soft < 0.003 * n &&
     ((flat > 0.55 * n && sharp > 0.24 * rough) || (white > 0.15 * n && (sharp > 0.3 * rough || flat > 0.6 * n))));
   return rough < 0.004 * n || (flat > 0.55 * n && sharp > 0.24 * rough && soft < 0.015 * n) ||
@@ -162,6 +165,10 @@ function makePanel(px, W, r, id, imageId) {
     p.gray.forEach((v, i) => { if (p.text[i]) p.gray[i] = bg; });
     g.data.set(p.gray);
   }
+  // 같은 모양이 가로세로로 되풀이되는 그림. 촘촘하면 웰 플레이트 그림으로 보고 뺀다.
+  const pitch = p.graphic ? 0 : lattice(p.gray, p.w, p.h);
+  p.lattice = pitch > 0;
+  if (p.lattice && !p.dark && pitch < 0.22) p.graphic = true;
   clahe ??= new cv.CLAHE(3, new cv.Size(8, 8));
   clahe.apply(g, eq);
   p.feat = features(eq, p.text, false);
@@ -170,6 +177,35 @@ function makePanel(px, W, r, id, imageId) {
   p.thumb = thumbnail(p.gray, p.w, p.h);
   src.delete(); g.delete(); eq.delete(); fl.delete();
   return p;
+}
+
+/** 두 방향으로 되풀이되는 격자의 간격(변 길이에 대한 비율, 큰 쪽). 격자가 아니면 0. */
+function lattice(g, w, h) {
+  const f = Math.max(w, h) / 96, W = Math.round(w / f), H = Math.round(h / f);
+  if (Math.min(W, H) < 24) return 0;
+  const src = cv.matFromArray(h, w, cv.CV_8UC1, g), d = new cv.Mat();
+  cv.resize(src, d, new cv.Size(W, H), 0, 0, cv.INTER_AREA);
+  const s = Float32Array.from(d.data); src.delete(); d.delete();
+  const mx = Math.floor(W * 0.45), my = Math.floor(H * 0.45), L = 2 * mx + 1, r = new Float32Array(L * (my + 1));
+  for (let dy = 0; dy <= my; dy++) for (let dx = dy ? -mx : 0; dx <= mx; dx++) {
+    let n = 0, a = 0, b = 0, aa = 0, bb = 0, ab = 0;
+    for (let y = 0; y < H - dy; y++) for (let x = Math.max(0, -dx), o = y * W, e = Math.min(W, W - dx); x < e; x++) {
+      const p = s[o + x], q = s[o + dy * W + x + dx]; n++; a += p; b += q; aa += p * p; bb += q * q; ab += p * q;
+    }
+    const va = aa - a * a / n, vb = bb - b * b / n;
+    r[dy * L + dx + mx] = va > n && vb > n ? (ab - a * b / n) / Math.sqrt(va * vb) : 0;
+  }
+  const at = (x, y) => y < 0 || (y === 0 && x < 0) ? r[-y * L - x + mx] : r[y * L + x + mx], peaks = [];
+  for (let y = 0; y < my; y++) for (let x = 1 - mx; x < mx; x++) {
+    const c = at(x, y);
+    if (c < 0.7 || (y === 0 && x <= 0) || Math.hypot(x, y) < 5) continue;
+    let top = true;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) if ((i || j) && at(x + i, y + j) > c) top = false;
+    if (top) peaks.push({ x, y, len: Math.hypot(x, y) });
+  }
+  peaks.sort((p, q) => p.len - q.len);
+  const p = peaks[0], q = p && peaks.find(q => Math.abs(p.x * q.y - p.y * q.x) > 0.5 * p.len * q.len);
+  return q ? Math.max(...[p, q].map(k => Math.max(Math.abs(k.x) / W, k.y / H))) : 0;
 }
 
 /** 어두운 사진에 박힌 글씨·화살표·눈금 막대. 여러 사진에 똑같이 들어가므로 비교에서 뺀다. */
@@ -233,7 +269,8 @@ function features(mat, text, flipped) {
 /* ---------- 2. 두 패널 비교 ---------- */
 
 function comparePanels(A, B) {
-  const self_ = A === B, found = [];
+  const self_ = A === B, found = [], grid = A.lattice && B.lattice;
+  if (self_ && grid) return found; // 격자는 어디를 옮겨도 자기 자신과 닮는다
   for (const mirrored of [false, true]) {
     let pairs = matchFeatures(A.feat, mirrored ? B.flip : B.feat, self_ && !mirrored);
     for (let round = 0; round < (self_ ? 5 : 3) && pairs.length >= 7; round++) {
@@ -244,12 +281,15 @@ function comparePanels(A, B) {
       const v = verify(A, B, M, self_);
       const need = self_ ? 0.8 : 0.55;
       const n = m.inliers.length;
-      if (v && n >= 7 && v.agree >= need && credible(n, v)) add(found, A, B, M, mirrored, n, v, self_);
+      if (v && n >= 7 && v.agree >= need && credible(n, v) && !(grid && gridOnly(v))) add(found, A, B, M, mirrored, n, v, self_);
     }
   }
-  if (!self_ && !found.length) { const d = compareWhole(A, B); if (d) add(found, A, B, d.M, d.mirrored, 0, d.v, false); }
+  if (!self_ && !found.length) { const d = compareWhole(A, B); if (d && !(grid && gridOnly(d.v))) add(found, A, B, d.M, d.mirrored, 0, d.v, false); }
   return found;
 }
+
+/** 격자만 겹치고 칸 안의 내용은 다른 경우(마이크로웰 등). */
+const gridOnly = v => v.agree < 0.8 || v.fine < 0.5;
 
 /** 미세 무늬가 압축으로 사라진 그림은 일치점 수와 일치율을 더 엄격하게 본다. */
 const credible = (n, v) => v.fine >= 0.5 || (n >= 20 && v.fine >= 0.15) || (n >= 12 && v.fine >= 0.3 && v.area >= 0.2);
