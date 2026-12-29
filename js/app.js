@@ -54,9 +54,9 @@ async function start(file) {
         const id = me.images.size + 1, c = x.canvas;
         const label = x.unit === '쪽' ? `${x.page}쪽 · 이미지 ${x.index}` : `슬라이드 ${x.page} · 이미지 ${x.index}`;
         const data = c.getContext('2d').getImageData(0, 0, c.width, c.height);
-        const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.93));
+        const blob = await new Promise(r => (x.shown ?? c).toBlob(r, 'image/jpeg', 0.93));
         me.images.set(id, { id, label, w: c.width, h: c.height, url: URL.createObjectURL(blob) });
-        c.width = c.height = 0;
+        c.width = c.height = 0; if (x.shown) x.shown.width = x.shown.height = 0;
         const job = me.detector.prep(id, data).then(ps => me.panels.push(...ps));
         preps.push(job); active.add(job);
         job.catch(() => {}).finally(() => active.delete(job));

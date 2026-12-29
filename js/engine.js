@@ -112,7 +112,7 @@ function looksGraphic(g, W, x0, y0, x1, y1) {
   const w = x1 - x0, h = y1 - y0;
   if (w < 8 || h < 8) return true;
   const S = new Uint32Array((w + 1) * (h + 1)); // 명암이 없거나 너무 날카로운 픽셀 수의 적분 영상
-  let flat = 0, sharp = 0, white = 0, soft = 0; const n = w * h;
+  let flat = 0, sharp = 0, white = 0, soft = 0, dark = 0, faint = 0; const n = w * h;
   for (let y = 0; y < h; y++) for (let x = 0, row = 0; x < w; x++) {
     let lo = 255, hi = 0;
     for (let j = -1; j <= 1; j++) for (let i = -1, o = (y0 + y + j) * W + x0 + x; i <= 1; i++) {
@@ -120,16 +120,21 @@ function looksGraphic(g, W, x0, y0, x1, y1) {
     }
     const d = hi - lo;
     if (d <= 6) flat++; else if (d >= 70) sharp++;
-    if (lo >= 244) white++;
+    if (lo >= 244) white++; else if (hi < 70) dark++;
+    if (d > 3) faint++;
     row += d <= 6 || d >= 70 ? 1 : 0;
     S[(y + 1) * (w + 1) + x + 1] = S[y * (w + 1) + x + 1] + row;
   }
   for (let y = 7; y <= h; y++) for (let x = 7, o = y * (w + 1), p = (y - 7) * (w + 1); x <= w; x++)
     if (S[o + x] - S[p + x] - S[o + x - 7] + S[p + x - 7] === 0) soft++;
   const rough = n - flat;
+  // 어두운 배경은 형광 사진이다. 글씨, 화살표, 눈금 막대가 얹혀 있어도 빼지 않는다.
+  if (dark > 0.3 * n) return faint < 0.002 * n;
+  if (white < 0.3 * n) return rough < 0.004 * n || (soft < 0.003 * n &&
+    ((flat > 0.55 * n && sharp > 0.24 * rough) || (white > 0.15 * n && (sharp > 0.3 * rough || flat > 0.6 * n))));
   return rough < 0.004 * n || (flat > 0.55 * n && sharp > 0.24 * rough && soft < 0.015 * n) ||
     (white > 0.3 * n && flat > 0.6 * n && soft < 0.012 * n) ||
-    (white > 0.15 * n && soft < 0.003 * n && (sharp > 0.3 * rough || flat > 0.6 * n));
+    (soft < 0.003 * n && (sharp > 0.3 * rough || flat > 0.6 * n));
 }
 
 function makePanel(px, W, r, id, imageId) {
@@ -148,22 +153,66 @@ function makePanel(px, W, r, id, imageId) {
   const src = cv.matFromArray(r.h, r.w, cv.CV_8UC1, native), g = new cv.Mat(), eq = new cv.Mat(), fl = new cv.Mat();
   cv.resize(src, g, new cv.Size(p.w, p.h), 0, 0, s < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
   p.gray = new Uint8Array(g.data);
+  p.dark = p.gray.reduce((k, v) => k + (v < 70 ? 1 : 0), 0) > 0.3 * p.gray.length;
+  p.text = p.dark ? textMask(p.gray, p.w, p.h) : null;
+  if (p.text) { // 글씨 자리를 배경 밝기로 메워 주변 세포의 비교를 방해하지 않게 한다.
+    const count = new Uint32Array(256); let n = 0, bg = 0;
+    p.gray.forEach((v, i) => { if (!p.text[i]) { count[v]++; n++; } });
+    for (let k = count[0]; k < n / 2; k += count[++bg]);
+    p.gray.forEach((v, i) => { if (p.text[i]) p.gray[i] = bg; });
+    g.data.set(p.gray);
+  }
   clahe ??= new cv.CLAHE(3, new cv.Size(8, 8));
   clahe.apply(g, eq);
-  p.feat = features(eq, false);
+  p.feat = features(eq, p.text, false);
   cv.flip(eq, fl, 1);
-  p.flip = features(fl, true);
+  p.flip = features(fl, p.text, true);
   p.thumb = thumbnail(p.gray, p.w, p.h);
   src.delete(); g.delete(); eq.delete(); fl.delete();
   return p;
 }
 
-function features(mat) {
+/** 어두운 사진에 박힌 글씨·화살표·눈금 막대. 여러 사진에 똑같이 들어가므로 비교에서 뺀다. */
+function textMask(g, w, h) {
+  const seen = new Uint8Array(w * h), mask = new Uint8Array(w * h); let any = false;
+  for (let s = 0; s < g.length; s++) {
+    if (g[s] < 170 || seen[s]) continue;
+    const comp = [s]; seen[s] = 1; let top = 0;
+    for (let k = 0; k < comp.length; k++) {
+      const q = comp[k], x = q % w; if (g[q] > top) top = g[q];
+      for (const r of [x > 0 ? q - 1 : -1, x < w - 1 ? q + 1 : -1, q - w, q + w])
+        if (r >= 0 && r < g.length && !seen[r] && g[r] >= 170) { seen[r] = 1; comp.push(r); }
+    }
+    if (comp.length < 20) continue;
+    // 글씨는 밝기가 고르고 윤곽이 뚝 끊긴다. 세포는 밝기가 고르지 않고 가장자리가 번진다.
+    let even = 0, edge = 0, cut = 0;
+    for (const q of comp) {
+      if (g[q] >= top - 12) even++;
+      const x = q % w, y = q / w | 0;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const u = x + dx, v = y + dy; if (u < 0 || v < 0 || u >= w || v >= h || g[v * w + u] >= 170) continue;
+        edge++; const a = x + 3 * dx, b = y + 3 * dy;
+        if (a < 0 || b < 0 || a >= w || b >= h || g[b * w + a] < top - 110) cut++;
+      }
+    }
+    if (even < 0.4 * comp.length || cut < 0.7 * edge) continue;
+    any = true;
+    for (const q of comp) { const x = q % w, y = q / w | 0;
+      for (let v = Math.max(0, y - 5); v <= Math.min(h - 1, y + 5); v++) mask.fill(1, v * w + Math.max(0, x - 5), v * w + Math.min(w, x + 6)); }
+  }
+  return any ? mask : null;
+}
+
+function features(mat, text, flipped) {
   if (!akaze) { akaze = new cv.AKAZE(); akaze.setThreshold(0.0001); }
   const kps = new cv.KeyPointVector(), desc = new cv.Mat(), mask = new cv.Mat();
   akaze.detectAndCompute(mat, mask, kps, desc);
   const n = kps.size(), all = [];
-  for (let i = 0; i < n; i++) { const k = kps.get(i); all.push([k.response, k.pt.x, k.pt.y, k.size, k.angle, i]); }
+  for (let i = 0; i < n; i++) {
+    const k = kps.get(i), x = Math.round(k.pt.x), y = Math.round(k.pt.y);
+    if (text && text[Math.min(mat.rows - 1, y) * mat.cols + (flipped ? mat.cols - 1 - Math.min(mat.cols - 1, x) : Math.min(mat.cols - 1, x))]) continue;
+    all.push([k.response, k.pt.x, k.pt.y, k.size, k.angle, i]);
+  }
   all.sort((a, b) => b[0] - a[0]);
   // 한곳에 몰리지 않도록 8x8 격자마다 상한을 둔다.
   const cap = Math.ceil(N_FEAT / 28), cells = new Uint16Array(64), pick = [], rest = [];
@@ -370,7 +419,7 @@ function verify(A, B, M, self_) {
     if (u < 0 || v < 0 || u >= B.w - 1 || v >= B.h - 1) { b[o] = a[o]; continue; }
     const i = u | 0, j = v | 0, fu = u - i, fv = v - j, p = j * B.w + i;
     b[o] = (bs[p] * (1 - fu) + bs[p + 1] * fu) * (1 - fv) + (bs[p + B.w] * (1 - fu) + bs[p + B.w + 1] * fu) * fv;
-    inside[o] = 1;
+    inside[o] = B.text?.[p] ? 0 : 1;
   }
   const R = 8, mul = (p, q) => { const o = new Float32Array(p.length); for (let i = 0; i < o.length; i++) o[i] = p[i] * q[i]; return o; };
   const ma = box(a, w, h, R), mb = box(b, w, h, R), aa = box(mul(a, a), w, h, R), bb = box(mul(b, b), w, h, R), ab = box(mul(a, b), w, h, R);
@@ -379,7 +428,7 @@ function verify(A, B, M, self_) {
   const state = new Uint8Array(cw * ch), val = new Float32Array(cw * ch); // 0 판단불가 1 불일치 2 일치
   for (let j = 0; j < ch; j++) for (let i = 0; i < cw; i++) {
     const o = (j * C + 4) * w + i * C + 4;
-    if (!inside[o] || !inside[(j * C) * w + i * C] || !inside[(j * C + 7) * w + i * C + 7]) continue;
+    if (!inside[o] || !inside[(j * C) * w + i * C] || !inside[(j * C + 7) * w + i * C + 7] || A.text?.[o]) continue;
     const va = Math.max(0, aa[o] - ma[o] ** 2), vb = Math.max(0, bb[o] - mb[o] ** 2);
     if (Math.max(va, vb) < 9) continue; // 무늬가 없는 면
     const r = (ab[o] - ma[o] * mb[o]) / Math.sqrt((va + 0.5) * (vb + 0.5));
@@ -407,11 +456,20 @@ function verify(A, B, M, self_) {
   for (let j = y0; j <= y1; j++) for (let i = x0; i <= x1; i++) {
     const q = j * cw + i; if (state[q]) valid++; if (state[q] === 2) { hit++; sum += val[q]; }
   }
-  const area = hit * C * C, minArea = Math.min(w * h, B.w * B.h / (scale * scale));
-  if (area < Math.max(2500, (self_ ? 0.008 : 0.03) * minArea)) return null;
-  const bx = { x: x0 * C, y: y0 * C, w: (x1 - x0 + 1) * C, h: (y1 - y0 + 1) * C };
+  let area = hit * C * C; const minArea = Math.min(w * h, B.w * B.h / (scale * scale));
+  let bx = { x: x0 * C, y: y0 * C, w: (x1 - x0 + 1) * C, h: (y1 - y0 + 1) * C };
+  if (area < Math.max(2500, (self_ ? 0.008 : 0.03) * minArea)) {
+    // 세포가 드문 형광 사진은 배경이 대부분이라 일치 면적이 작다. 겹친 곳 전체에서 세포들이 함께 맞는지 본다.
+    if (self_ || !A.dark || !B.dark) return null;
+    const cells = []; let all = 0; hit = 0; sum = 0;
+    state.forEach((v, q) => { if (v) all++; if (v === 2) { hit++; sum += val[q]; cells.push(q); } });
+    const X = cells.map(q => q % cw), Y = cells.map(q => q / cw | 0), l = Math.min(...X), t = Math.min(...Y);
+    bx = { x: l * C, y: t * C, w: (Math.max(...X) - l + 1) * C, h: (Math.max(...Y) - t + 1) * C };
+    if (hit < 15 || hit < 0.7 * all || bx.w * bx.h < 0.1 * minArea) return null;
+    valid = all; area = hit * C * C;
+  }
   if (bx.w < 32 || bx.h < 32) return null;
-  if (isGraphic(A.gray, w, bx.x, bx.y, bx.x + bx.w, bx.y + bx.h)) return null; // 글자·눈금만 같은 경우
+  if (!A.dark && isGraphic(A.gray, w, bx.x, bx.y, bx.x + bx.w, bx.y + bx.h)) return null; // 글자·눈금만 같은 경우
   // 큰 모양(밴드, 둥근 세포)만 닮은 것과 구별하려고 미세한 잡음 무늬끼리의 상관도 잰다.
   const la = box(a, w, h, 4), lb = box(b, w, h, 4), lim = v => Math.max(-10, Math.min(10, v));
   let n = 0, sp = 0, sq = 0, pp = 0, qq = 0, pq = 0; const gain = Math.sqrt(varRatio(best, aa, ma, bb, mb, w, cw, C));

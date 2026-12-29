@@ -1,5 +1,5 @@
 // 파일에서 이미지를 꺼내는 모듈. 모든 처리는 브라우저 메모리 안에서만 이뤄진다.
-// yield: { type:'image', canvas, page, index, unit } | { type:'skipped', where, reason } | { type:'progress', done, total }
+// yield: { type:'image', canvas(비교용), shown(표시용, 없으면 canvas), page, index, unit } | { type:'skipped', where, reason } | { type:'progress', done, total }
 
 const MAX_SIDE = 2600;   // 이보다 큰 이미지는 줄여서 검사
 const MIN_SIDE = 40;     // 아이콘 크기 이하는 무시
@@ -84,6 +84,18 @@ async function* fromPdf(file) {
         const render = page.render({ canvas, viewport, intent: 'print', annotationMode: 0, recordImages: true });
         await render.promise;
         const coords = page.imageCoordinates ?? render.imageCoordinates;
+        // 비교에는 그림 위에 얹힌 글자와 선을 뺀 화면을 쓴다. 화면에는 원래 모습(canvas)을 보여 준다.
+        const bare = makeCanvas(canvas.width, canvas.height);
+        const isText = new Set([O.showText, O.showSpacedText, O.nextLineShowText, O.nextLineSetSpacingShowText].filter(v => v !== undefined));
+        const isStroke = new Set([O.stroke, O.closeStroke]);
+        const keep = (i, list) => {
+          const fn = (list ?? ops).fnArray[i];
+          if (isText.has(fn)) return false;
+          if (fn !== O.constructPath) return true;
+          const prev = (list ?? ops).fnArray[i - 1];
+          return prev === O.clip || prev === O.eoClip || !isStroke.has((list ?? ops).argsArray[i]?.[0]);
+        };
+        await page.render({ canvas: bare, viewport, intent: 'print', annotationMode: 0, operationsFilter: keep }).promise;
         const boxes = mergeBoxes(toBoxes(coords, canvas.width, canvas.height));
         let i = 0;
         for (const b of boxes) {
@@ -98,9 +110,9 @@ async function* fromPdf(file) {
               continue;
             }
           }
-          yield { type: 'image', canvas: crop(canvas, b.x, b.y, b.w, b.h), page: n, index: i, unit: '쪽' };
+          yield { type: 'image', canvas: crop(bare, b.x, b.y, b.w, b.h), shown: crop(canvas, b.x, b.y, b.w, b.h), page: n, index: i, unit: '쪽' };
         }
-        canvas.width = canvas.height = 0;
+        canvas.width = canvas.height = bare.width = bare.height = 0;
       } catch (e) {
         yield { type: 'skipped', where: `${n}쪽`, reason: '이 쪽을 읽지 못했습니다: ' + (e?.message ?? e), problem: true };
       } finally {
