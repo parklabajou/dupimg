@@ -47,6 +47,7 @@ canvas{display:block;max-width:100%}
 .overlay input{width:100%;accent-color:var(--act)}
 #inventory{margin-top:28px;font-size:14px}
 summary{cursor:pointer;font-size:16px;font-weight:600}
+#inventory h3{margin-top:20px}
 #inventory p{color:var(--soft);margin-top:6px}
 .thumbs{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:12px;margin-top:12px}
 .thumbs .stage{height:96px;padding:4px}.thumbs canvas{max-height:88px}

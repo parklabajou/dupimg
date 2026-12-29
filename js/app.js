@@ -33,7 +33,7 @@ addEventListener('beforeunload', e => { if (run && !$('result').hidden && run.fi
 function reset() {
   if (run) { run.stopped = true; run.detector.destroy(); for (const i of run.images.values()) URL.revokeObjectURL(i.url); }
   run = null;
-  $('cards').replaceChildren(); $('thumbs').replaceChildren();
+  $('cards').replaceChildren(); $('thumbs').replaceChildren(); $('excluded').replaceChildren();
   $('result').hidden = $('progress').hidden = $('error').hidden = true; drop.hidden = false;
 }
 
@@ -69,7 +69,7 @@ async function start(file) {
     const count = new Map();
     for (const p of me.panels) { p.no = (count.get(p.imageId) ?? 0) + 1; count.set(p.imageId, p.no); }
     for (const p of me.panels) p.label = me.images.get(p.imageId).label + (count.get(p.imageId) > 1 ? ` · 패널 ${p.no}` : '');
-    me.findings = await me.detector.compare(me.panels, (d, t) => show('패널끼리 비교하는 중', 0.5 + d / t * 0.5, `${d.toLocaleString()} / ${t.toLocaleString()}쌍`));
+    me.findings = await me.detector.compare(me.panels.filter(p => !p.graphic), (d, t) => show('패널끼리 비교하는 중', 0.5 + d / t * 0.5, `${d.toLocaleString()} / ${t.toLocaleString()}쌍`));
     if (me.stopped) return;
     me.detector.destroy();
     render(me);
@@ -88,8 +88,8 @@ function render(r) {
   $('progress').hidden = true; $('result').hidden = false;
   $('fname').textContent = `${r.file.name} · ${new Date().toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })} 검사`;
   const n = r.findings.length, sure = r.findings.filter(f => f.strong).length;
-  $('headline').textContent = n ? [sure && `거의 확실 ${sure}건`, n - sure && `의심 ${n - sure}건`].filter(Boolean).join(', ') : r.panels.length ? '겹치는 이미지를 찾지 못했습니다' : '검사할 수 있는 이미지가 없습니다';
-  $('counts').textContent = `이미지 ${r.images.size}개에서 패널 ${r.panels.length}개를 찾아 비교했습니다 (사진 ${nPhoto}, 그래프·글자 ${r.panels.length - nPhoto}).`;
+  $('headline').textContent = n ? [sure && `거의 확실 ${sure}건`, n - sure && `의심 ${n - sure}건`].filter(Boolean).join(', ') : nPhoto ? '겹치는 사진을 찾지 못했습니다' : '비교할 사진이나 젤 이미지가 없습니다';
+  $('counts').textContent = `사진·젤 패널 ${nPhoto}개를 비교했습니다. 그래프·글자·모식도 ${r.panels.length - nPhoto}개는 제외했습니다.`;
   const bad = r.skipped.filter(s => s.problem);
   $('warn').hidden = !bad.length;
   $('warn').textContent = bad.length ? `검사하지 못한 이미지가 ${bad.length}개 있습니다. 직접 확인해 주세요.\n` + bad.map(s => `${s.where}: ${s.reason}`).join('\n') : '';
@@ -100,15 +100,15 @@ function render(r) {
   });
   for (const p of r.panels) {
     const fig = el('figure'), st = el('div', 'stage'), cv = el('canvas'); st.append(cv);
-    fig.append(st, el('figcaption', '', p.label + (p.graphic ? ' (그래프·글자)' : '')));
+    fig.append(st, el('figcaption', '', p.label));
     fig.draw = async () => paint(cv, await image(r, p), p.rect, 240);
-    $('thumbs').append(fig); io.observe(fig);
+    $(p.graphic ? 'excluded' : 'thumbs').append(fig); io.observe(fig);
   }
-  for (const s of r.skipped.filter(s => !s.problem)) $('thumbs').append(el('p', '', `${s.where}: ${s.reason} (제외)`));
+  for (const s of r.skipped.filter(s => !s.problem)) $('excluded').append(el('p', '', `${s.where}: ${s.reason}`));
+  $('exbox').hidden = !$('excluded').childElementCount;
 }
 
 function describe(f) {
-  if (f.graphic) return '그래프·글자 그림 전체가 일치';
   const t = [];
   if (f.mirrored) t.push('좌우 반전');
   const a = Math.round(f.angle); if (Math.abs(a) >= 2) t.push(`${Math.abs(a)}° 회전`);

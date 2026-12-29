@@ -68,7 +68,13 @@ function splitPanels(g, W, H) {
     const v = runs(r, false), hz = runs(r, true);
     if (!v.length || !hz.length) return [];
     const t = { x0: v[0][0], x1: v.at(-1)[1], y0: hz[0][0], y1: hz.at(-1)[1] };
-    if (t.x1 - t.x0 < MIN || t.y1 - t.y0 < MIN) return [];
+    if (t.x1 - t.x0 < MIN || t.y1 - t.y0 < MIN) {
+      // 배경이 하얗게 날아간 얇은 블롯은 여백을 되돌려 살린다.
+      if (Math.min(t.x1 - t.x0, t.y1 - t.y0) < 12 || Math.max(t.x1 - t.x0, t.y1 - t.y0) < 80) return [];
+      const px = Math.max(0, Math.ceil((MIN + 4 - (t.x1 - t.x0)) / 2)), py = Math.max(0, Math.ceil((MIN + 4 - (t.y1 - t.y0)) / 2));
+      const p = { x0: Math.max(0, t.x0 - px), x1: Math.min(W, t.x1 + px), y0: Math.max(0, t.y0 - py), y1: Math.min(H, t.y1 + py) };
+      return p.x1 - p.x0 >= MIN && p.y1 - p.y0 >= MIN && !isGraphic(g, W, p.x0, p.y0, p.x1, p.y1) ? [p] : [];
+    }
     if (depth < 8) for (const [segs, horizontal] of hz.length >= v.length ? [[hz, true], [v, false]] : [[v, false], [hz, true]]) {
       if (segs.length < 2) continue;
       const kids = segs.flatMap(([a, b]) => visit(horizontal ? { ...t, y0: a, y1: b } : { ...t, x0: a, x1: b }, depth + 1));
@@ -86,20 +92,44 @@ function splitPanels(g, W, H) {
   return out.map(r => ({ x: r.x0, y: r.y0, w: r.x1 - r.x0, h: r.y1 - r.y0 }));
 }
 
-/** 그래프·글자처럼 평평한 면과 날카로운 선으로만 된 그림인지. */
+/**
+ * 그래프·글자·모식도인지. 이런 그림은 평평한 면과 가는 선으로만 이뤄지고,
+ * 사진·젤·블롯에는 부드럽게 이어지는 명암(soft)이 넓게 있다.
+ */
 function isGraphic(g, W, x0, y0, x1, y1) {
-  let flat = 0, sharp = 0, n = 0, white = 0;
-  for (let y = Math.max(1, y0); y < y1 - 1; y++) for (let x = Math.max(1, x0); x < x1 - 1; x++) {
+  if (!looksGraphic(g, W, x0, y0, x1, y1)) return false;
+  // 크게 늘린 사진은 명암이 완만해져 그림처럼 보일 수 있어 절반 크기로 한 번 더 확인한다.
+  const w = (x1 - x0) >> 1, h = (y1 - y0) >> 1;
+  if (Math.min(w, h) < 40) return true;
+  const s = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0, o = (y0 + 2 * y) * W + x0; x < w; x++, o += 2)
+    s[y * w + x] = (g[o] + g[o + 1] + g[o + W] + g[o + W + 1]) >> 2;
+  return looksGraphic(s, w, 0, 0, w, h);
+}
+
+function looksGraphic(g, W, x0, y0, x1, y1) {
+  x0 = Math.max(1, x0); y0 = Math.max(1, y0); x1 = Math.min(W - 1, x1); y1 = Math.min(g.length / W - 1, y1);
+  const w = x1 - x0, h = y1 - y0;
+  if (w < 8 || h < 8) return true;
+  const S = new Uint32Array((w + 1) * (h + 1)); // 명암이 없거나 너무 날카로운 픽셀 수의 적분 영상
+  let flat = 0, sharp = 0, white = 0, soft = 0; const n = w * h;
+  for (let y = 0; y < h; y++) for (let x = 0, row = 0; x < w; x++) {
     let lo = 255, hi = 0;
-    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
-      const v = g[(y + j) * W + x + i]; if (v < lo) lo = v; if (v > hi) hi = v;
+    for (let j = -1; j <= 1; j++) for (let i = -1, o = (y0 + y + j) * W + x0 + x; i <= 1; i++) {
+      const v = g[o + i]; if (v < lo) lo = v; if (v > hi) hi = v;
     }
-    n++; if (hi - lo <= 6) flat++; else if (hi - lo >= 70) sharp++;
+    const d = hi - lo;
+    if (d <= 6) flat++; else if (d >= 70) sharp++;
     if (lo >= 244) white++;
+    row += d <= 6 || d >= 70 ? 1 : 0;
+    S[(y + 1) * (w + 1) + x + 1] = S[y * (w + 1) + x + 1] + row;
   }
-  if (!n) return true;
+  for (let y = 7; y <= h; y++) for (let x = 7, o = y * (w + 1), p = (y - 7) * (w + 1); x <= w; x++)
+    if (S[o + x] - S[p + x] - S[o + x - 7] + S[p + x - 7] === 0) soft++;
   const rough = n - flat;
-  return rough < 0.004 * n || (flat > 0.6 * n && sharp > 0.3 * rough) || (white > 0.6 * n && sharp > 0.2 * rough);
+  return rough < 0.004 * n || (flat > 0.55 * n && sharp > 0.24 * rough && soft < 0.015 * n) ||
+    (white > 0.3 * n && flat > 0.6 * n && soft < 0.012 * n) ||
+    (white > 0.15 * n && soft < 0.003 * n && (sharp > 0.3 * rough || flat > 0.6 * n));
 }
 
 function makePanel(px, W, r, id, imageId) {
@@ -154,7 +184,6 @@ function features(mat) {
 /* ---------- 2. 두 패널 비교 ---------- */
 
 function comparePanels(A, B) {
-  if (A.graphic || B.graphic) return A.graphic && B.graphic && A !== B ? compareGraphs(A, B) : [];
   const self_ = A === B, found = [];
   for (const mirrored of [false, true]) {
     let pairs = matchFeatures(A.feat, mirrored ? B.flip : B.feat, self_ && !mirrored);
@@ -185,7 +214,7 @@ function add(found, A, B, M, mirrored, inliers, v, self_) {
   f.angle = Math.atan2(M[3], M[0]) * 180 / Math.PI;
   if (mirrored) f.angle = Math.atan2(-M[3], -M[0]) * 180 / Math.PI; // 좌우 반전 후의 회전각
   f.colorDiff = Math.hypot(...A.chroma.map((c, i) => c - B.chroma[i]));
-  f.strong = v.agree >= 0.8 && v.ncc >= 0.88 && v.fine >= 0.35 && (inliers >= 15 || inliers === 0);
+  f.strong = v.agree >= 0.8 && v.ncc >= 0.88 && v.fine >= (self_ ? 0.75 : 0.35) && (inliers >= 15 || inliers === 0);
   if (self_) {
     // A→B 와 B→A 로 두 번 잡힌 것은 하나로
     const bb = bounds(f.quadB);
@@ -239,34 +268,6 @@ function matchFeatures(fa, fb, same) {
   }
   da.delete(); db.delete(); res.delete();
   return out.sort((a, b) => a.d - b.d);
-}
-
-function inkBox({ gray, w, h }) {
-  let x0 = w, x1 = -1, y0 = h, y1 = -1;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (gray[y * w + x] < 170) {
-    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
-  }
-  return x1 - x0 > 20 && y1 - y0 > 20 ? { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } : null;
-}
-
-/** 그래프·글자 그림은 눈금과 글꼴이 비슷하기 마련이라, 전체가 똑같을 때만 알린다. */
-function compareGraphs(A, B) {
-  // 여백과 압축 얼룩의 차이를 없애려고 진한 잉크의 바깥 테두리끼리 맞춘다.
-  const p = inkBox(A), q = inkBox(B);
-  if (!p || !q || Math.abs(Math.log(p.w / p.h * q.h / q.w)) > 0.03) return [];
-  const sx = q.w / p.w, sy = q.h / p.h, M = [sx, 0, q.x - sx * p.x, 0, sy, q.y - sy * p.y];
-  const { w, h } = A, a = box(A.gray, w, h, 3), b = box(B.gray, B.w, B.h, 3);
-  let ink = 0, diff = 0;
-  for (let y = p.y; y < p.y + p.h; y++) for (let x = p.x; x < p.x + p.w; x++) {
-    const v = Math.min(B.h - 1, Math.round(M[4] * y + M[5])), u = Math.min(B.w - 1, Math.round(M[0] * x + M[2]));
-    const c = a[y * w + x], d = b[v * B.w + u];
-    if (Math.min(c, d) < 235) { ink++; if (Math.abs(c - d) > 40) diff++; }
-  }
-  if (!ink || diff > 0.03 * ink) return [];
-  const found = [];
-  add(found, A, B, M, false, 0, { box: { x: 0, y: 0, w, h }, agree: 1 - diff / ink, ncc: 1, fine: 1, area: 1 }, false);
-  found[0].graphic = true;
-  return found;
 }
 
 /** 두 패널 사이의 이동·회전·확대 변환을 찾는다(RANSAC → 최소제곱). */
