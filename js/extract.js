@@ -74,7 +74,8 @@ async function* fromPdf(file) {
       const page = await doc.getPage(n);
       try {
         const ops = await page.getOperatorList({ intent: 'print', annotationMode: 0 });
-        if (!ops.fnArray.some(f => imageOps.has(f))) continue;
+        const drawn = ops.fnArray.filter(f => f === O.constructPath).length > 30; // 선으로 그린 그래프가 있을 만한 쪽
+        if (!drawn && !ops.fnArray.some(f => imageOps.has(f))) continue;
 
         const v1 = page.getViewport({ scale: 1 });
         const scale = Math.min(PDF_SCALE, Math.sqrt(24e6 / (v1.width * v1.height)));
@@ -111,6 +112,17 @@ async function* fromPdf(file) {
             }
           }
           yield { type: 'image', canvas: crop(bare, b.x, b.y, b.w, b.h), shown: crop(canvas, b.x, b.y, b.w, b.h), page: n, index: i, unit: '쪽' };
+        }
+        if (drawn) {
+          // 선으로 그린 그래프: 글자와 사진을 뺀 화면에서 그래프만 골라낸다.
+          const lines = makeCanvas(canvas.width, canvas.height);
+          await page.render({ canvas: lines, viewport, intent: 'print', annotationMode: 0,
+            operationsFilter: (k, list) => { const fn = (list ?? ops).fnArray[k]; return !isText.has(fn) && !imageOps.has(fn); } }).promise;
+          const g = lines.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#fff';
+          for (const b of boxes) g.fillRect(b.x - 2, b.y - 2, b.w + 4, b.h + 4);
+          const all = [0, 0, canvas.width, canvas.height];
+          yield { type: 'image', chartsOnly: true, canvas: crop(lines, ...all), shown: crop(canvas, ...all), page: n, index: i + 1, unit: '쪽' };
+          lines.width = lines.height = 0;
         }
         canvas.width = canvas.height = bare.width = bare.height = 0;
       } catch (e) {

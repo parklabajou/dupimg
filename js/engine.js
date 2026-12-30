@@ -19,7 +19,10 @@ self.onmessage = async ({ data }) => {
     await ready;
     if (data.op === 'prep') post(data.id, prep(data));
     else if (data.op === 'load') { for (const p of data.panels) panels.set(p.id, p); post(data.id, true); }
-    else if (data.op === 'pairs') post(data.id, data.pairs.flatMap(([a, b]) => comparePanels(panels.get(a), panels.get(b))));
+    else if (data.op === 'pairs') post(data.id, data.pairs.flatMap(([a, b]) => {
+      const A = panels.get(a), B = panels.get(b);
+      return data.quick && !promising(A, B) ? [] : comparePanels(A, B);
+    }));
     else if (data.op === 'ping') post(data.id, true);
   } catch (e) {
     self.postMessage({ id: data.id, error: typeof e === 'number' && cv.exceptionFromPtr ? cv.exceptionFromPtr(e).msg : (e?.message ?? String(e)) });
@@ -28,11 +31,17 @@ self.onmessage = async ({ data }) => {
 
 /* ---------- 1. 패널 분리와 특징점 ---------- */
 
-function prep({ imageId, rgba, w, h }) {
+function prep({ imageId, rgba, w, h, chartsOnly }) {
   const px = new Uint8ClampedArray(rgba);
   const gray = toGray(px, w, 0, 0, w, h, false);
-  const rects = splitPanels(gray, w, h);
-  return rects.map((r, i) => makePanel(px, w, r, `${imageId}:${i}`, imageId));
+  // 검은 테두리로 둘러싼 블롯은 테두리 안쪽만 따로 떼어, 옆의 글자·눈금과 섞이지 않게 한다.
+  const frames = chartsOnly ? [] : findFrames(gray, w, h), rest = frames.length ? px.slice() : px;
+  for (const f of frames) for (let y = f.y0; y < f.y1; y++) {
+    gray.fill(255, y * w + f.x0, y * w + f.x1); rest.fill(255, (y * w + f.x0) * 4, (y * w + f.x1) * 4);
+  }
+  const rects = [...frames.map(f => ({ ...f.inner, src: px })), ...splitPanels(gray, w, h)].sort((a, b) => a.y - b.y || a.x - b.x);
+  const out = rects.map((r, i) => makePanel(r.src ?? rest, w, { x: r.x, y: r.y, w: r.w, h: r.h }, `${imageId}:${i}`, imageId, chartsOnly));
+  return chartsOnly ? out.filter(p => p.chart) : out;
 }
 
 function toGray(px, W, x, y, w, h, useMax) {
@@ -40,6 +49,71 @@ function toGray(px, W, x, y, w, h, useMax) {
   for (let j = 0, o = 0; j < h; j++) for (let i = 0, p = ((y + j) * W + x) * 4; i < w; i++, p += 4)
     g[o++] = useMax ? Math.max(px[p], px[p + 1], px[p + 2]) : 0.299 * px[p] + 0.587 * px[p + 1] + 0.114 * px[p + 2];
   return g;
+}
+
+/** 가는 검은 선으로 둘러싼 네모(블롯 테두리)를 찾는다. */
+function findFrames(g, W, H) {
+  const DARK = 130, open = [], lines = [];
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (g[y * W + x] >= DARK) continue;
+      const a = x; while (x < W && g[y * W + x] < DARK) x++;
+      if (x - a < 40) continue;
+      const l = open.find(l => l.y1 === y && Math.abs(l.x0 - a) <= 4 && Math.abs(l.x1 - x) <= 4);
+      if (l) l.y1 = y + 1; else { const n = { x0: a, x1: x, y0: y, y1: y + 1 }; open.push(n); lines.push(n); }
+    }
+    for (let i = open.length - 1; i >= 0; i--) if (open[i].y1 < y) open.splice(i, 1);
+    if (lines.length > 4000) return [];
+  }
+  const thin = lines.filter(l => l.y1 - l.y0 <= 9), out = [];
+  const col = (x, y0, y1) => { let n = 0; for (let y = y0; y < y1; y++) if (g[y * W + x] < DARK) n++; return n / (y1 - y0); };
+  for (const t of thin) for (const b of thin) {
+    if (b.y0 - t.y1 < 18 || Math.abs(b.x0 - t.x0) > 4 || Math.abs(b.x1 - t.x1) > 4) continue;
+    const x0 = Math.min(t.x0, b.x0), x1 = Math.max(t.x1, b.x1);
+    if ((x1 - x0) * (b.y1 - t.y0) > 0.5 * W * H) break;
+    let l = -1, q = -1;
+    for (let i = 0; i < 8; i++) { if (col(x0 + i, t.y1, b.y0) > 0.9) l = x0 + i; if (col(x1 - 1 - i, t.y1, b.y0) > 0.9) q = x1 - 1 - i; }
+    if (l < 0 || q < 0) continue;
+    while (l + 1 < q && col(l + 1, t.y1, b.y0) > 0.6) l++;
+    while (q - 1 > l && col(q - 1, t.y1, b.y0) > 0.6) q--;
+    const inner = { x: l + 2, y: t.y1 + 1, w: q - l - 3, h: b.y0 - t.y1 - 2 };
+    if (inner.w >= 48 && inner.h >= 14 && inner.w > 0.8 * inner.h && bandLike(g, W, inner))
+      out.push({ x0, x1, y0: t.y0, y1: b.y1, inner });
+    break;
+  }
+  // 같은 틀이 두 번 잡히거나 겹쳐 있으면 가장 안쪽 것만 쓴다.
+  const area = r => r.w * r.h, keep = [];
+  for (const f of out.sort((a, b) => area(a.inner) - area(b.inner))) {
+    const p = f.inner, hit = keep.some(({ inner: q }) => {
+      const w = Math.min(p.x + p.w, q.x + q.w) - Math.max(p.x, q.x), h = Math.min(p.y + p.h, q.y + q.h) - Math.max(p.y, q.y);
+      return w > 0 && h > 0 && w * h > 0.3 * area(q);
+    });
+    if (!hit) keep.push(f);
+  }
+  return keep;
+}
+
+/** 네모 안에 번지는 밴드나 사진이 있는지. 그래프의 빈 막대나 빗금 막대는 아니다. */
+function bandLike(g, W, r) {
+  let ramp = 0, sharp = 0, n = 0; const hist = new Uint32Array(256);
+  for (let y = r.y + 1; y < r.y + r.h - 1; y++) for (let x = r.x + 1; x < r.x + r.w - 1; x++) {
+    const o = y * W + x, d = Math.max(Math.abs(g[o] - g[o - 1]), Math.abs(g[o] - g[o + 1]), Math.abs(g[o] - g[o - W]), Math.abs(g[o] - g[o + W]));
+    n++; hist[g[o]]++; if (d >= 3 && d < 30) ramp++; else if (d >= 30) sharp++;
+  }
+  let lo = 0, hi = 255; for (let k = 0; (k += hist[lo]) < 0.02 * n;) lo++; for (let k = 0; (k += hist[hi]) < 0.02 * n;) hi--;
+  let mid = 0; for (let k = 0; (k += hist[mid]) < 0.5 * n;) mid++;
+  return mid >= 120 && hi - lo > 40 && ramp > 0.06 * n && sharp < 0.6 * ramp;
+}
+
+/** 왼쪽 세로축과 아래 가로축이 모서리에서 만나는지. */
+function hasAxes(g, w, h) {
+  if (w < 80 || h < 80) return false;
+  const DARK = 150, V = [], U = [];
+  // 축의 바깥쪽(왼쪽, 아래쪽)은 비어 있다. 색을 채운 도형의 가장자리와 구별한다.
+  const light = (x, y, dx, dy, n) => { let k = 0; for (let i = 0; i < n; i++, x += dx, y += dy) if (x >= 0 && y < h && g[y * w + x] < DARK) k++; return k < 0.3 * n; };
+  for (let x = 0; x < w * 0.6; x++) { let n = 0; for (let y = 0; y <= h; y++) { if (y < h && g[y * w + x] < DARK) n++; else { if (n >= 0.45 * h && light(x - 8, y - n, 0, 1, n)) V.push({ x, end: y }); n = 0; } } }
+  for (let y = h * 0.4 | 0; y < h; y++) { let n = 0; for (let x = 0; x <= w; x++) { if (x < w && g[y * w + x] < DARK) n++; else { if (n >= 0.45 * w && light(x - n, y + 8, 1, 0, n)) U.push({ y, start: x - n }); n = 0; } } }
+  return V.some(v => U.some(u => Math.abs(v.end - u.y) < 0.12 * h && Math.abs(v.x - u.start) < 0.12 * w));
 }
 
 /** 흰 여백을 따라 그림을 패널로 나눈다(재귀 XY-cut). */
@@ -140,16 +214,30 @@ function looksGraphic(g, W, x0, y0, x1, y1, plain) {
     (soft < 0.003 * n && (sharp > 0.3 * rough || flat > 0.6 * n));
 }
 
-function makePanel(px, W, r, id, imageId) {
-  let sum = 0, cr = 0, cg = 0, cb = 0; const col = [1, 1, 1]; // col: 어두운 배경을 뺀 대표 색
+function makePanel(px, W, r, id, imageId, chartsOnly) {
+  const G = 24, tiles = new Float32Array(G * G * 3); // 부분별 색(채널 사진 구별용)
+  const hues = new Uint32Array(6); // 빨강 노랑 초록 청록 파랑 자홍
+  let tint = 0, sum = 0, cr = 0, cg = 0, cb = 0; const col = [1, 1, 1]; // col: 어두운 배경을 뺀 대표 색
   for (let y = r.y; y < r.y + r.h; y += 2) for (let x = r.x, p = (y * W + r.x) * 4; x < r.x + r.w; x += 2, p += 8) {
     cr += px[p]; cg += px[p + 1]; cb += px[p + 2]; sum += 1;
-    if (Math.max(px[p], px[p + 1], px[p + 2]) > 60) { col[0] += px[p]; col[1] += px[p + 1]; col[2] += px[p + 2]; }
+    const R = px[p], g = px[p + 1], B = px[p + 2], hi = Math.max(R, g, B), d = hi - Math.min(R, g, B);
+    if (d > 24) tint++;
+    if (d > 50) hues[Math.round((hi === R ? (g - B) / d + 6 : hi === g ? (B - R) / d + 2 : (R - g) / d + 4)) % 6]++;
+    if (Math.max(px[p], px[p + 1], px[p + 2]) > 60) {
+      const o = (((y - r.y) * G / r.h | 0) * G + ((x - r.x) * G / r.w | 0)) * 3;
+      tiles[o] += px[p]; tiles[o + 1] += px[p + 1]; tiles[o + 2] += px[p + 2]; col[0] += px[p]; col[1] += px[p + 1]; col[2] += px[p + 2]; }
   }
   const mean = (cr + cg + cb) / (3 * sum), tot = col[0] + col[1] + col[2];
   // 어두운 형광 사진은 밝기 가중 평균 대신 최댓값을 써서 파란색(DAPI)이 묻히지 않게 한다.
   const native = toGray(px, W, r.x, r.y, r.w, r.h, mean < 90);
-  const p = { id, imageId, rect: r, chroma: col.map(c => c / tot), graphic: isGraphic(native, r.w, 0, 0, r.w, r.h) };
+  const p = { id, imageId, rect: r, chroma: col.map(c => c / tot), tiles, graphic: chartsOnly || isGraphic(native, r.w, 0, 0, r.w, r.h), mono: tint < 0.02 * sum };
+  // 흰 바탕의 색 글씨 한 줄
+  if (!p.mono && r.h < 70 && native.reduce((k, v) => k + (v >= 240 ? 1 : 0), 0) > 0.35 * native.length) p.graphic = true;
+  const lit = hues.reduce((a, b) => a + b, 0);
+  p.colors = hues.filter(n => n > 0.07 * lit).length;
+  p.axes = mean > 120 && hasAxes(native, r.w, r.h);
+  p.chart = p.graphic && p.axes;
+  if (p.graphic && !p.chart) return p; // 비교하지 않을 그림
 
   const s = Math.min(3, WORK / Math.sqrt(r.w * r.h));
   p.s = s; p.w = Math.round(r.w * s); p.h = Math.round(r.h * s);
@@ -157,7 +245,9 @@ function makePanel(px, W, r, id, imageId) {
   cv.resize(src, g, new cv.Size(p.w, p.h), 0, 0, s < 1 ? cv.INTER_AREA : cv.INTER_CUBIC);
   p.gray = new Uint8Array(g.data);
   p.dark = p.gray.reduce((k, v) => k + (v < 70 ? 1 : 0), 0) > 0.3 * p.gray.length;
-  p.text = p.dark ? textMask(p.gray, p.w, p.h) : null;
+  // 어두운 바탕의 흑백 젤은 색을 뒤집은 것도 만들어 밝은 바탕의 블롯과 비교한다.
+  const inv = p.mono && !p.graphic && p.gray.reduce((k, v) => k + (v < 128 ? 1 : 0), 0) > 0.5 * p.gray.length ? p.gray.map(v => 255 - v) : null;
+  p.text = p.dark ? textLines(p.gray, p.w, p.h, s, textMask(p.gray, p.w, p.h)) : null;
   if (p.text) { // 글씨 자리를 배경 밝기로 메워 주변 세포의 비교를 방해하지 않게 한다.
     const count = new Uint32Array(256); let n = 0, bg = 0;
     p.gray.forEach((v, i) => { if (!p.text[i]) { count[v]++; n++; } });
@@ -171,10 +261,15 @@ function makePanel(px, W, r, id, imageId) {
   if (p.lattice && !p.dark && pitch < 0.22) p.graphic = true;
   clahe ??= new cv.CLAHE(3, new cv.Size(8, 8));
   clahe.apply(g, eq);
-  p.feat = features(eq, p.text, false);
+  const cap = Math.max(260, Math.min(N_FEAT, Math.round(r.w * r.h / 40))); // 작은 그림은 늘려도 정보가 늘지 않는다
+  p.feat = features(eq, p.text, false, cap);
   cv.flip(eq, fl, 1);
-  p.flip = features(fl, p.text, true);
+  p.flip = features(fl, p.text, true, cap);
   p.thumb = thumbnail(p.gray, p.w, p.h);
+  if (inv) {
+    g.data.set(inv); clahe.apply(g, eq); cv.flip(eq, fl, 1);
+    p.inv = { gray: inv, dark: false, text: null, feat: features(eq, null, false, cap), flip: features(fl, null, true, cap), thumb: thumbnail(inv, p.w, p.h), inv: null };
+  }
   src.delete(); g.delete(); eq.delete(); fl.delete();
   return p;
 }
@@ -239,7 +334,42 @@ function textMask(g, w, h) {
   return any ? mask : null;
 }
 
-function features(mat, text, flipped) {
+/** 색이 있거나 어두운 라벨 글씨. 낱글자 하나로는 세포와 구별이 안 되므로, 밑줄이 맞는 비슷한 크기의 조각이 셋 이상 나란할 때만 글씨로 본다. */
+function textLines(g, w, h, s, mask) {
+  const far = 2 + Math.ceil(1.5 * s);
+  for (const level of [170, 120, 80]) {
+    const seen = new Uint8Array(w * h), parts = [];
+    for (let i = 0; i < g.length; i++) {
+      if (g[i] < level || seen[i]) continue;
+      const comp = [i]; seen[i] = 1; let x0 = w, x1 = 0, y0 = h, y1 = 0, top = 0;
+      for (let k = 0; k < comp.length; k++) {
+        const q = comp[k], x = q % w, y = q / w | 0;
+        x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); top = Math.max(top, g[q]);
+        for (const r of [x > 0 ? q - 1 : -1, x < w - 1 ? q + 1 : -1, q - w, q + w]) if (r >= 0 && r < g.length && !seen[r] && g[r] >= level) { seen[r] = 1; comp.push(r); }
+      }
+      const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+      if (ch < 10 || ch > 0.4 * h || cw > 1.6 * ch || comp.length < 20) continue;
+      let edge = 0, cut = 0;
+      for (const q of comp) { const x = q % w, y = q / w | 0;
+        for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const u = x + dx, v = y + dy; if (u < 0 || v < 0 || u >= w || v >= h || g[v * w + u] >= level) continue;
+          edge++; const a = x + far * dx, b = y + far * dy; if (a < 0 || b < 0 || a >= w || b >= h || g[b * w + a] < 0.55 * top) cut++;
+        } }
+      if (cut >= 0.6 * edge) parts.push({ comp, x0, x1, y1, ch });
+    }
+    parts.sort((a, b) => a.x0 - b.x0);
+    const next = parts.map(p => parts.findIndex(q => q !== p && q.x0 > p.x0 && q.x0 - p.x1 < 0.6 * Math.max(p.ch, q.ch) && q.x0 > p.x1 - 3 &&
+      Math.abs(q.y1 - p.y1) < 0.2 * Math.max(p.ch, q.ch) && Math.min(p.ch, q.ch) > 0.55 * Math.max(p.ch, q.ch)));
+    const used = new Set();
+    parts.forEach((_, i) => { const run = []; for (let k = i; k >= 0; k = next[k]) run.push(k); if (run.length >= 3) run.forEach(k => used.add(k)); });
+    for (const k of used) { mask ??= new Uint8Array(w * h);
+      for (const q of parts[k].comp) { const x = q % w, y = q / w | 0;
+        for (let v = Math.max(0, y - 5); v <= Math.min(h - 1, y + 5); v++) mask.fill(1, v * w + Math.max(0, x - 5), v * w + Math.min(w, x + 6)); } }
+  }
+  return mask;
+}
+
+function features(mat, text, flipped, limit) {
   if (!akaze) { akaze = new cv.AKAZE(); akaze.setThreshold(0.0001); }
   const kps = new cv.KeyPointVector(), desc = new cv.Mat(), mask = new cv.Mat();
   akaze.detectAndCompute(mat, mask, kps, desc);
@@ -251,12 +381,12 @@ function features(mat, text, flipped) {
   }
   all.sort((a, b) => b[0] - a[0]);
   // 한곳에 몰리지 않도록 8x8 격자마다 상한을 둔다.
-  const cap = Math.ceil(N_FEAT / 28), cells = new Uint16Array(64), pick = [], rest = [];
+  const cap = Math.ceil(limit / 28), cells = new Uint16Array(64), pick = [], rest = [];
   for (const k of all) {
     const c = Math.min(7, k[1] / mat.cols * 8 | 0) + 8 * Math.min(7, k[2] / mat.rows * 8 | 0);
     (cells[c]++ < cap ? pick : rest).push(k);
   }
-  const sel = pick.concat(rest).slice(0, N_FEAT), L = desc.cols;
+  const sel = pick.concat(rest).slice(0, limit), L = desc.cols;
   const kp = new Float32Array(sel.length * 4), d = new Uint8Array(sel.length * L);
   sel.forEach((k, i) => {
     kp.set([k[1], k[2], k[3], k[4] * Math.PI / 180], i * 4);
@@ -268,7 +398,19 @@ function features(mat, text, flipped) {
 
 /* ---------- 2. 두 패널 비교 ---------- */
 
+/** 일치점이 패널에서 차지하는 범위 [가로, 세로]. 우연히 닮은 것은 밴드나 세포 하나에 몰려 있다. */
+function spread(ps, A, B) {
+  const ext = (k, n) => { const v = ps.map(p => p[k]).sort((a, b) => a - b), i = Math.floor(v.length * 0.1); return (v[v.length - 1 - i] - v[i]) / n; };
+  const a = [ext('x', A.w), ext('y', A.h)], b = [ext('u', B.w), ext('v', B.h)];
+  return a[0] * a[1] > b[0] * b[1] ? a : b;
+}
+
 function comparePanels(A, B) {
+  if (!!A.chart !== !!B.chart) return [];
+  if (A.chart) return A === B ? [] : compareCharts(A, B);
+  const blot = A.mono && B.mono;
+  let negative = false;
+  if (blot && !A.inv !== !B.inv) { negative = true; if (A.inv) A = { ...A, ...A.inv }; else B = { ...B, ...B.inv }; }
   const self_ = A === B, found = [], grid = A.lattice && B.lattice;
   if (self_ && grid) return found; // 격자는 어디를 옮겨도 자기 자신과 닮는다
   for (const mirrored of [false, true]) {
@@ -278,31 +420,94 @@ function comparePanels(A, B) {
       if (!m) break;
       pairs = pairs.filter(p => !m.inliers.includes(p));
       const M = mirrored ? unflip(m.M, B.w) : m.M;
+      const n = m.inliers.length;
+      if (n < (blot && !(A.dark && B.dark) ? (self_ ? 40 : 15) : 8)) break; // 남은 일치점으로는 증거가 모자란다
       const v = verify(A, B, M, self_);
       const need = self_ ? 0.8 : 0.55;
-      const n = m.inliers.length;
-      if (v && n >= 7 && v.agree >= need && credible(n, v) && !(grid && gridOnly(v))) add(found, A, B, M, mirrored, n, v, self_);
+      if (v) v.spread = spread(m.inliers, A, B);
+      if (v && n >= 7 && v.agree >= need && credible(n, v) && !(grid && gridOnly(v)) &&
+        ((blot && blotOk(n, v, self_, negative)) || ((!blot || (A.dark && B.dark && v.fine >= 0.8)) && photoOk(n, v, self_))) &&
+        !(A.axes && B.axes && v.white > 0.15 && (v.agree < 0.93 || v.cover < 0.7))) add(found, A, B, M, mirrored, n, v, self_);
     }
   }
-  if (!self_ && !found.length) { const d = compareWhole(A, B); if (d && !(grid && gridOnly(d.v))) add(found, A, B, d.M, d.mirrored, 0, d.v, false); }
+  if (!self_ && !found.length) { const d = compareWhole(A, B); if (d && !(grid && gridOnly(d.v)) && (!blot || blotOk(0, d.v, false, negative))) add(found, A, B, d.M, d.mirrored, 0, d.v, false); }
+  if (negative) for (const f of found) f.negative = true;
+  return found;
+}
+
+/**
+ * 흑백 블롯·젤. 잘라 붙이지 않은 한 밴드 하나만 겹칠 수는 없다. 띠 전체가 배경 잡음까지 같거나,
+ * 일부라면 잡음이 뚜렷이 같다는 증거가 많아야 한다.
+ */
+function blotOk(n, v, self_, negative) {
+  if (self_) return n >= 40 && v.fine >= 0.8 && v.agree >= 0.85;
+  const wide = v.spread ? Math.max(...v.spread) >= 0.5 : v.cover >= 0.7; // 한 밴드가 아니라 띠 전체에 걸쳐 맞는지
+  if (n === 0) return v.cover >= 0.7 && v.fine >= 0.75 && v.agree >= 0.8;
+  if (!wide) return n >= 40 && v.fine >= 0.7 && v.agree >= 0.8;
+  if (negative) return n >= 60 && v.agree >= 0.75; // 반전하면 흔한 밴드 모양끼리도 닮기 쉽다
+  return n >= 60 || (n >= 28 && v.agree >= 0.7) || (n >= 15 && v.cover >= 0.55 && v.fine >= 0.6 && v.agree >= 0.75);
+}
+/** 컬러 사진. 일치점이 적거나 거의 흰 바탕(글자, 그래프)에서만 맞은 것은 버린다. */
+function photoOk(n, v, self_) {
+  if (n < 12 && !(v.fine >= 0.8 && v.agree >= 0.8)) return false;
+  if (n < 20 && v.agree < 0.7) return false;
+  // 세포 하나 크기만 닮은 것은 우연일 때가 많다.
+  const most = Math.max(...v.spread);
+  if (n < 60 && most < 0.15) return false; // 화살표나 글자 하나에 몰려 있다
+  const wide = !self_ && v.spread[0] >= 0.4 && v.spread[1] >= 0.4; // 사진 전체에 걸쳐 맞는다
+  if (v.area < 0.1 && n < 25 && !wide && !(n >= 15 && v.fine >= 0.75 && v.agree >= 0.9 && most >= 0.25 && !self_)) return false;
+  if (self_ && v.area < 0.015 && n < 40) return false;
+  return v.white < 0.4 || n >= 60;
+}
+
+/** 그래프는 축만 같을 때가 많으므로 전체가 빈틈없이 겹칠 때만 같은 그래프로 본다. */
+function compareCharts(A, B) {
+  const found = [], ratio = A.w / A.h / (B.w / B.h);
+  if (ratio < 0.75 || ratio > 1.33) return found;
+  const m = fitTransform(matchFeatures(A.feat, B.feat, false));
+  if (!m || m.inliers.length < 20) return found;
+  const v = verify(A, B, m.M, false, true);
+  if (v && v.agree >= 0.93 && v.fine >= 0.8 && v.cover >= 0.7) { add(found, A, B, m.M, false, m.inliers.length, v, false); for (const f of found) f.chart = true; }
   return found;
 }
 
 /** 격자만 겹치고 칸 안의 내용은 다른 경우(마이크로웰 등). */
 const gridOnly = v => v.agree < 0.8 || v.fine < 0.5;
 
+/** 패널이 아주 많을 때 쓰는 예비 비교. 뚜렷한 특징점 일부만 맞춰 보고 가망이 없으면 건너뛴다. */
+function promising(A, B) {
+  if (A === B || A.chart || B.chart) return true;
+  const swap = A.mono && B.mono && !A.inv !== !B.inv, a = swap && A.inv ? A.inv : A, b = swap && B.inv ? B.inv : B;
+  const n = Math.min(130, a.feat.n), top = { n, L: a.feat.L, kp: a.feat.kp, d: a.feat.d.subarray(0, n * a.feat.L) };
+  for (const f of [b.feat, b.flip]) {
+    const ps = matchFeatures(top, f, false);
+    if (ps.length < 5) continue;
+    // 이동·회전·크기가 서로 맞는 일치점이 몇 개인지 한 점씩 기준으로 센다.
+    for (const p of ps) {
+      const c = p.s * Math.cos(p.t), q = p.s * Math.sin(p.t); let k = 0;
+      for (const o of ps) {
+        const x = o.x - p.x, y = o.y - p.y, e = Math.hypot(p.u + c * x - q * y - o.u, p.v + q * x + c * y - o.v);
+        if (e < 6 + 0.12 * p.s * Math.hypot(x, y)) k++;
+      }
+      if (k >= 5) return true;
+    }
+  }
+  return false;
+}
+
 /** 미세 무늬가 압축으로 사라진 그림은 일치점 수와 일치율을 더 엄격하게 본다. */
 const credible = (n, v) => v.fine >= 0.5 || (n >= 20 && v.fine >= 0.15) || (n >= 12 && v.fine >= 0.3 && v.area >= 0.2);
 
 function add(found, A, B, M, mirrored, inliers, v, self_) {
   const quadB = corners(v.box).map(([x, y]) => apply(M, x, y));
-  const f = { a: A.id, b: B.id, M: toImage(A, B, M), mirrored, inliers, agree: v.agree, ncc: v.ncc, fine: v.fine, area: v.area,
+  const f = { a: A.id, b: B.id, M: toImage(A, B, M), mirrored, inliers, agree: v.agree, ncc: v.ncc, fine: v.fine, area: v.area, cover: v.cover, spread: v.spread,
     boxA: imageBox(A, v.box), quadB: quadB.map(([x, y]) => [x / B.s + B.rect.x, y / B.s + B.rect.y]) };
   const det = M[0] * M[4] - M[1] * M[3];
   f.scale = Math.sqrt(Math.abs(det)) * A.s / B.s;
   f.angle = Math.atan2(M[3], M[0]) * 180 / Math.PI;
   if (mirrored) f.angle = Math.atan2(-M[3], -M[0]) * 180 / Math.PI; // 좌우 반전 후의 회전각
-  f.colorDiff = Math.hypot(...A.chroma.map((c, i) => c - B.chroma[i]));
+  const ca = hue(A, f.boxA), cb = hue(B, bounds(f.quadB)); // 겹친 영역끼리의 색 차이
+  f.colorDiff = Math.hypot(...ca.map((c, i) => c - cb[i]));
   f.strong = v.agree >= 0.8 && v.ncc >= 0.88 && v.fine >= (self_ ? 0.75 : 0.35) && (inliers >= 15 || inliers === 0);
   if (self_) {
     // A→B 와 B→A 로 두 번 잡힌 것은 하나로
@@ -316,6 +521,12 @@ function add(found, A, B, M, mirrored, inliers, v, self_) {
   found.push(f);
 }
 
+function hue(P, b) {
+  const G = 24, c = [1, 1, 1], at = (v, o, n) => Math.max(0, Math.min(G - 1, Math.floor((v - o) / n * G)));
+  for (let y = at(b.y, P.rect.y, P.rect.h); y <= at(b.y + b.h, P.rect.y, P.rect.h); y++) for (let x = at(b.x, P.rect.x, P.rect.w); x <= at(b.x + b.w, P.rect.x, P.rect.w); x++)
+    for (let k = 0; k < 3; k++) c[k] += P.tiles[(y * G + x) * 3 + k];
+  const t = c[0] + c[1] + c[2]; return c.map(v => v / t);
+}
 const apply = (M, x, y) => [M[0] * x + M[1] * y + M[2], M[3] * x + M[4] * y + M[5]];
 const corners = b => [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x, b.y + b.h]];
 const unflip = (M, w) => [-M[0], -M[1], w - 1 - M[2], M[3], M[4], M[5]];
@@ -361,6 +572,7 @@ function matchFeatures(fa, fb, same) {
 
 /** 두 패널 사이의 이동·회전·확대 변환을 찾는다(RANSAC → 최소제곱). */
 function fitTransform(pairs) {
+  if (pairs.length < 7) return null;
   let seed = 7; const rnd = () => (seed = (seed * 48271) % 2147483647) / 2147483647; // 매번 같은 결과
   let best = null, score = 0;
   const test = (M, loose) => {
@@ -448,7 +660,7 @@ function box(src, w, h, r) { // 이동 평균
 }
 
 /** B 를 A 위에 겹쳐 놓고 어디까지 실제로 같은지 지역 상관계수로 확인한다. */
-function verify(A, B, M, self_) {
+function verify(A, B, M, self_, chart) {
   const { w, h } = A, scale = Math.sqrt(Math.abs(M[0] * M[4] - M[1] * M[3]));
   // 해상도가 다른 두 이미지를 같은 선명도로 맞춘다.
   const ra = Math.max(1, Math.round(0.7 / scale)), rb = Math.max(1, Math.round(0.7 * scale));
@@ -509,16 +721,18 @@ function verify(A, B, M, self_) {
     valid = all; area = hit * C * C;
   }
   if (bx.w < 32 || bx.h < 32) return null;
-  if (!A.dark && isGraphic(A.gray, w, bx.x, bx.y, bx.x + bx.w, bx.y + bx.h)) return null; // 글자·눈금만 같은 경우
+  if (!A.dark && !chart && isGraphic(A.gray, w, bx.x, bx.y, bx.x + bx.w, bx.y + bx.h)) return null; // 글자·눈금만 같은 경우
   // 큰 모양(밴드, 둥근 세포)만 닮은 것과 구별하려고 미세한 잡음 무늬끼리의 상관도 잰다.
   const la = box(a, w, h, 4), lb = box(b, w, h, 4), lim = v => Math.max(-10, Math.min(10, v));
+  let white = 0;
   let n = 0, sp = 0, sq = 0, pp = 0, qq = 0, pq = 0; const gain = Math.sqrt(varRatio(best, aa, ma, bb, mb, w, cw, C));
   for (let y = bx.y; y < Math.min(h, bx.y + bx.h); y++) for (let x = bx.x; x < Math.min(w, bx.x + bx.w); x++) {
     const o = y * w + x; if (!inside[o]) continue;
+    if (a[o] >= 240) white++;
     const p = lim(a[o] - la[o]), q = lim((b[o] - lb[o]) * gain); n++; sp += p; sq += q; pp += p * p; qq += q * q; pq += p * q;
   }
   const fine = (pq - sp * sq / n) / Math.sqrt((pp - sp * sp / n) * (qq - sq * sq / n) + 1e-6);
-  return { box: bx, agree: hit / valid, ncc: sum / hit, area: area / minArea, fine };
+  return { box: bx, agree: hit / valid, ncc: sum / hit, area: area / minArea, fine, white: white / Math.max(1, n), cover: bx.w * bx.h / minArea };
 }
 
 function varRatio(cells, aa, ma, bb, mb, w, cw, C) {

@@ -1,6 +1,6 @@
 import { ACCESS_HASH } from './config.js';
 import { extractImages } from './extract.js';
-import { Detector } from './detector.js';
+import { Detector, sameField } from './detector.js';
 
 const $ = id => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -48,16 +48,16 @@ async function start(file) {
     const preps = [], active = new Set();
     for await (const x of extractImages(file)) {
       if (me.stopped) return;
-      if (x.type === 'progress') show('파일에서 이미지를 꺼내는 중', x.done / x.total * 0.5, `${x.done} / ${x.total} · 이미지 ${me.images.size}개`);
+      if (x.type === 'progress') show('파일에서 이미지를 꺼내는 중', x.done / x.total * 0.5, `${x.done} / ${x.total} · 그림 ${me.images.size}개`);
       else if (x.type === 'skipped') me.skipped.push(x);
       else {
         const id = me.images.size + 1, c = x.canvas;
-        const label = x.unit === '쪽' ? `${x.page}쪽 · 이미지 ${x.index}` : `슬라이드 ${x.page} · 이미지 ${x.index}`;
+        const label = x.chartsOnly ? `${x.page}쪽 · 그래프` : x.unit === '쪽' ? `${x.page}쪽 · 이미지 ${x.index}` : `슬라이드 ${x.page} · 이미지 ${x.index}`;
         const data = c.getContext('2d').getImageData(0, 0, c.width, c.height);
         const blob = await new Promise(r => (x.shown ?? c).toBlob(r, 'image/jpeg', 0.93));
-        me.images.set(id, { id, label, w: c.width, h: c.height, url: URL.createObjectURL(blob) });
+        me.images.set(id, { id, label, page: `${x.unit}${x.page}`, w: c.width, h: c.height, url: URL.createObjectURL(blob) });
         c.width = c.height = 0; if (x.shown) x.shown.width = x.shown.height = 0;
-        const job = me.detector.prep(id, data).then(ps => me.panels.push(...ps));
+        const job = me.detector.prep(id, data, x.chartsOnly).then(ps => me.panels.push(...ps));
         preps.push(job); active.add(job);
         job.catch(() => {}).finally(() => active.delete(job));
         while (active.size > 6) await Promise.race(active); // 메모리가 넘치지 않게 밀린 일을 기다린다
@@ -69,7 +69,7 @@ async function start(file) {
     const count = new Map();
     for (const p of me.panels) { p.no = (count.get(p.imageId) ?? 0) + 1; count.set(p.imageId, p.no); }
     for (const p of me.panels) p.label = me.images.get(p.imageId).label + (count.get(p.imageId) > 1 ? ` · 패널 ${p.no}` : '');
-    me.findings = await me.detector.compare(me.panels.filter(p => !p.graphic), (d, t) => show('패널끼리 비교하는 중', 0.5 + d / t * 0.5, `${d.toLocaleString()} / ${t.toLocaleString()}쌍`));
+    me.findings = await me.detector.compare(me.panels.filter(p => !p.graphic || p.chart), (d, t) => show('패널끼리 비교하는 중', 0.5 + d / t * 0.5, `${d.toLocaleString()} / ${t.toLocaleString()}쌍`));
     if (me.stopped) return;
     me.detector.destroy();
     render(me);
@@ -82,27 +82,34 @@ async function start(file) {
 
 /* ---------- 결과 ---------- */
 function render(r) {
-  const nPhoto = r.panels.filter(p => !p.graphic).length;
+  const nPhoto = r.panels.filter(p => !p.graphic).length, nChart = r.panels.filter(p => p.chart).length;
   const byId = new Map(r.panels.map(p => [p.id, p]));
-  r.findings.sort((a, b) => b.strong - a.strong || b.area - a.area);
+  for (const f of r.findings) {
+    const A = byId.get(f.a), B = byId.get(f.b), same = r.images.get(A.imageId).page === r.images.get(B.imageId).page;
+    f.field = same ? sameField(f, A, B) : null;
+  }
+  const rank = f => f.field ? 2 : f.strong ? 0 : 1;
+  r.findings.sort((a, b) => rank(a) - rank(b) || b.area - a.area);
   $('progress').hidden = true; $('result').hidden = false;
   $('fname').textContent = `${r.file.name} · ${new Date().toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })} 검사`;
-  const n = r.findings.length, sure = r.findings.filter(f => f.strong).length;
-  $('headline').textContent = n ? [sure && `거의 확실 ${sure}건`, n - sure && `의심 ${n - sure}건`].filter(Boolean).join(', ') : nPhoto ? '겹치는 사진을 찾지 못했습니다' : '비교할 사진이나 젤 이미지가 없습니다';
-  $('counts').textContent = `사진·젤 패널 ${nPhoto}개를 비교했습니다. 그래프·글자·모식도 ${r.panels.length - nPhoto}개는 제외했습니다.`;
+  const n = r.findings.length, field = r.findings.filter(f => f.field).length, sure = r.findings.filter(f => f.strong && !f.field).length, weak = n - field - sure;
+  $('headline').textContent = n ? [sure && `거의 확실 ${sure}건`, weak && `의심 ${weak}건`, field && `같은 시야 ${field}건`].filter(Boolean).join(', ') : nPhoto + nChart > 1 ? '겹치는 그림을 찾지 못했습니다' : '비교할 그림이 없습니다';
+  $('counts').textContent = `사진·젤 ${nPhoto}개와 그래프 ${nChart}개를 비교했습니다. 글자·모식도 등 ${r.panels.length - nPhoto - nChart}개는 제외했습니다.`;
   const bad = r.skipped.filter(s => s.problem);
-  $('warn').hidden = !bad.length;
-  $('warn').textContent = bad.length ? `검사하지 못한 이미지가 ${bad.length}개 있습니다. 직접 확인해 주세요.\n` + bad.map(s => `${s.where}: ${s.reason}`).join('\n') : '';
+  const none = nPhoto + nChart < 2;
+  $('warn').hidden = !bad.length && !none;
+  $('warn').textContent = (none ? '이 파일에는 비교할 그림이 거의 들어 있지 않습니다. 일부 학술지 PDF는 그림을 빼고 링크만 넣습니다. 그림이 들어 있는 원고나 PPTX로 검사해 주세요.\n' : '') + (bad.length ? `검사하지 못한 이미지가 ${bad.length}개 있습니다. 직접 확인해 주세요.\n` + bad.map(s => `${s.where}: ${s.reason}`).join('\n') : '');
   const io = new IntersectionObserver(es => es.forEach(e => { if (e.isIntersecting) { io.unobserve(e.target); e.target.draw(); } }), { rootMargin: '600px' });
   r.findings.forEach((f, i) => {
     const c = card(r, f, i + 1, byId.get(f.a), byId.get(f.b));
+    if (f.field && !r.findings[i - 1]?.field) $('cards').append(el('h3', 'group', '같은 시야로 보이는 겹침'));
     r.cards.push(c); $('cards').append(c.node); c.node.draw = c.draw; io.observe(c.node);
   });
   for (const p of r.panels) {
     const fig = el('figure'), st = el('div', 'stage'), cv = el('canvas'); st.append(cv);
     fig.append(st, el('figcaption', '', p.label));
     fig.draw = async () => paint(cv, await image(r, p), p.rect, 240);
-    $(p.graphic ? 'excluded' : 'thumbs').append(fig); io.observe(fig);
+    $(p.graphic && !p.chart ? 'excluded' : 'thumbs').append(fig); io.observe(fig);
   }
   for (const s of r.skipped.filter(s => !s.problem)) $('excluded').append(el('p', '', `${s.where}: ${s.reason}`));
   $('exbox').hidden = !$('excluded').childElementCount;
@@ -110,6 +117,7 @@ function render(r) {
 
 function describe(f) {
   const t = [];
+  if (f.negative) t.push('흑백 반전');
   if (f.mirrored) t.push('좌우 반전');
   const a = Math.round(f.angle); if (Math.abs(a) >= 2) t.push(`${Math.abs(a)}° 회전`);
   if (f.scale > 1.08 || f.scale < 0.93) t.push(`크기 ${f.scale.toFixed(2)}배`);
@@ -138,10 +146,15 @@ const quadOf = b => [[b.x, b.y], [b.x + b.w, b.y], [b.x + b.w, b.y + b.h], [b.x,
 function card(r, f, no, A, B) {
   const node = el('article', 'card'), head = el('header'), title = el('div');
   title.append(el('h3', '', `${no}. ${A === B ? A.label + ' 안에서 반복' : `${A.label} ↔ ${B.label}`}`));
-  const how = el('p', 'how'); how.append(el('span', f.strong ? 'level' : 'level weak', f.strong ? '거의 확실' : '의심'),
-    ` · ${describe(f)} · 표시 영역의 ${Math.round(f.agree * 100)}%가 같은 무늬`);
+  const how = el('p', 'how'); how.append(el('span', f.strong && !f.field ? 'level' : 'level weak', f.field ? '같은 시야' : f.strong ? '거의 확실' : '의심'),
+    ` · ${f.chart ? '같은 그래프 · ' : ''}${describe(f)} · 표시 영역의 ${Math.round(f.agree * 100)}%가 같은 무늬`);
   title.append(how); head.append(title); node.append(head);
-  if (f.colorDiff > 0.12) node.append(el('p', 'hint', '두 그림의 색이 다릅니다. 같은 시야의 다른 채널이나 merge라면 정상일 수 있습니다.'));
+  const hint = f.field === 'zoom' ? '한 그림이 다른 그림의 일부를 확대한 것으로 보입니다. 확대 삽입 그림이라면 정상입니다.'
+    : f.field ? '같은 자리를 찍은 두 그림으로 보입니다. 다른 채널, merge, 시간 경과라면 정상이고, 서로 다른 시료라면 중복입니다.'
+    : f.chart ? '그래프 모양이 전체적으로 겹칩니다. 서로 다른 데이터라면 확인해 주세요.'
+    : f.negative ? '한쪽의 밝고 어두움을 뒤집으면 겹칩니다.'
+    : f.colorDiff > 0.12 ? '두 그림의 색이 다릅니다. 같은 시야의 다른 채널이나 merge라면 정상일 수 있습니다.' : '';
+  if (hint) node.append(el('p', 'hint', hint));
 
   const pair = el('div', 'pair'), views = [[A, quadOf(f.boxA)], [B, f.quadB]].map(([p, q]) => {
     const fig = el('figure'), cap = el('figcaption'), loc = el('canvas', 'loc'), st = el('div', 'stage'), cv = el('canvas');
